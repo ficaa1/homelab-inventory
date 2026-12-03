@@ -1133,4 +1133,161 @@ func TestRedirectsEdgeCasesAndRecovery(t *testing.T) {
 			t.Fatalf("expected PendingOpsCount=1 so UI displays Sync now, got %+v", ans)
 		}
 	})
+
+	// O. Retrying an interrupted rename A -> B via Add must not demote A->B into a standalone delete(A) before B publishes.
+	t.Run("retrying interrupted rename via Add keeps working source A", func(t *testing.T) {
+		dir := t.TempDir()
+		ag := &fakeAdGuard{}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["src.example"],"gatewayIp":"192.0.2.10"}`)})
+		ag.mu.Lock()
+		ag.failAddDomain = "dst.example"
+		ag.mu.Unlock()
+		resp, _ := n.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"src.example","newDomain":"dst.example","gatewayIp":"192.0.2.10","enabled":true}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on interrupted rename, got %d", resp.Status)
+		}
+		// User retries dst.example through Add while dst.example still fails.
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["dst.example"],"gatewayIp":"192.0.2.10"}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on failed add retry, got %d", resp.Status)
+		}
+		// Sync while dst.example still fails: src.example MUST remain live!
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 when dst.example still fails on sync, got %d", resp.Status)
+		}
+		srcAlive := false
+		for _, rw := range ag.rewrites {
+			if rw.Domain == "src.example" && rw.Answer == "192.0.2.10" && rw.isEnabled() {
+				srcAlive = true
+			}
+		}
+		if !srcAlive {
+			t.Fatalf("sync deleted working src.example before dst.example published: %+v", ag.rewrites)
+		}
+	})
+
+	// P. Pausing a partially completed move (B published, deleting A failed) must delete BOTH B and A.
+	t.Run("pausing partially completed move deletes both destination and carried source", func(t *testing.T) {
+		dir := t.TempDir()
+		ag := &fakeAdGuard{}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10:allowlist, RegionB=192.0.2.11:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["half.example"],"gatewayIp":"192.0.2.10"}`)})
+		ag.mu.Lock()
+		ag.failDelDomain = "half.example"
+		ag.mu.Unlock()
+		resp, _ := n.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"half.example","gatewayIp":"192.0.2.10","newGatewayIp":"192.0.2.11","enabled":true}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 when old delete failed, got %d", resp.Status)
+		}
+		ag.mu.Lock()
+		ag.failDelDomain = ""
+		ag.mu.Unlock()
+		// Now pause half.example on 192.0.2.11 -> BOTH 192.0.2.11 AND carried 192.0.2.10 must be deleted!
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"half.example","gatewayIp":"192.0.2.11","enabled":false}`)})
+		if resp.Status != 200 {
+			t.Fatalf("pause partially moved redirect failed: %d %s", resp.Status, resp.Body)
+		}
+		if len(ag.rewrites) != 0 {
+			t.Fatalf("expected both destination and carried source deleted on pause, got %+v", ag.rewrites)
+		}
+	})
+
+	// Q. Chaining a move across 3 gateways with the same hostname must not return 409.
+	t.Run("chained three-gateway move with same hostname succeeds", func(t *testing.T) {
+		dir := t.TempDir()
+		ag := &fakeAdGuard{}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "GwA=192.0.2.10:allowlist, GwB=192.0.2.11:allowlist, GwC=192.0.2.12:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["same.example"],"gatewayIp":"192.0.2.10"}`)})
+		// GwA -> GwB fails before publishing GwB.
+		ag.mu.Lock()
+		ag.failAddDomain = "same.example"
+		ag.mu.Unlock()
+		resp, _ := n.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"same.example","gatewayIp":"192.0.2.10","newGatewayIp":"192.0.2.11","enabled":true}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on GwA->GwB, got %d", resp.Status)
+		}
+		ag.mu.Lock()
+		ag.failAddDomain = ""
+		ag.mu.Unlock()
+		// Edit pending GwB rule to GwC: must succeed (not 409!) and clean up GwA.
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"same.example","gatewayIp":"192.0.2.11","newGatewayIp":"192.0.2.12","enabled":true}`)})
+		if resp.Status != 200 {
+			t.Fatalf("chained three-gateway move failed: %d %s", resp.Status, resp.Body)
+		}
+		if len(ag.rewrites) != 1 || ag.rewrites[0].Answer != "192.0.2.12" {
+			t.Fatalf("expected only GwC rewrite active after chained move, got %+v", ag.rewrites)
+		}
+	})
+
+	// R. Sync must still execute a pending pause even when an unrelated AdGuard answer exists for the same domain.
+	t.Run("sync completes pending pause despite unrelated AdGuard answer", func(t *testing.T) {
+		dir := t.TempDir()
+		en := true
+		ag := &fakeAdGuard{}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["pauseme.example"],"gatewayIp":"192.0.2.10"}`)})
+		// Fail pause on delete.
+		ag.mu.Lock()
+		ag.failDelDomain = "pauseme.example"
+		ag.mu.Unlock()
+		resp, _ := n.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"pauseme.example","gatewayIp":"192.0.2.10","enabled":false}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on failed pause, got %d", resp.Status)
+		}
+		// Another unrelated AdGuard rewrite exists for pauseme.example -> 192.0.2.99.
+		ag.mu.Lock()
+		ag.failDelDomain = ""
+		ag.rewrites = append(ag.rewrites, adguardRewrite{Domain: "pauseme.example", Answer: "192.0.2.99", Enabled: &en})
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if resp.Status != 200 {
+			t.Fatalf("sync after failed pause: %d %s", resp.Status, resp.Body)
+		}
+		hasManaged, hasUnrelated := false, false
+		for _, rw := range ag.rewrites {
+			if rw.Domain == "pauseme.example" && rw.Answer == "192.0.2.10" {
+				hasManaged = true
+			}
+			if rw.Domain == "pauseme.example" && rw.Answer == "192.0.2.99" {
+				hasUnrelated = true
+			}
+		}
+		if hasManaged || !hasUnrelated {
+			t.Fatalf("expected managed rewrite deleted and unrelated answer untouched, got %+v", ag.rewrites)
+		}
+	})
 }

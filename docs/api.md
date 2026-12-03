@@ -11,7 +11,9 @@ The updater does not need `/agent/status`; that route requires `API_TOKEN`.
 If `AGENT_TOKEN` is unset, agents use `API_TOKEN` and hold an admin credential;
 the API logs a warning. `OPERATOR_TOKEN` authorizes only release offers,
 restart/allowlisted execution, and operator-gated plugin actions or API mutations
-(such as network VPN redirect DNS/allowlist writes); unset disables those routes. Neither API nor agent tokens
+(such as network VPN redirect DNS/allowlist writes); when unset, those routes
+can still be authorized by a signed-in browser session with CSRF (and are
+disabled if neither is configured). Neither API nor agent tokens
 can authorize operator routes. Wrong/missing operator credentials return 403;
 other authentication failures return 401. GET routes also accept HEAD, including
 the agent download routes. JSON errors use `{"error":"..."}`. Only a successful first claim returns the API/agent tokens; code redemption
