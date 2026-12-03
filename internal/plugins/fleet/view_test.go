@@ -497,11 +497,16 @@ func TestStatusPrecedence(t *testing.T) {
 		{true, time.Minute, 7, &hostCounts{Drift: 1}, &older, "Disk critical", "crit"},
 		{true, time.Minute, 8, nil, &older, "Attention", "warn"},
 		{true, time.Minute, 15, &hostCounts{Broken: 1}, &older, "Attention", "warn"},
+		{true, time.Minute, 15, &hostCounts{Drift: 1}, &older, "Sync skipped", "warn"},
 		{true, time.Minute, 15, &hostCounts{}, &older, "Pending sync", "info"},
 		{true, 30 * time.Minute, 15, &hostCounts{}, &head, "OK", "ok"},
 	} {
 		t.Run(tc.word, func(t *testing.T) {
 			h := hostSummary{Counts: tc.counts, Commit: tc.commit, Disk: &disk{Total: 100, Free: tc.free}}
+			if tc.word == "Sync skipped" {
+				reason := "dirty checkout"
+				h.Skipped = &reason
+			}
 			if tc.seen {
 				v := e.Generated.Add(-tc.age)
 				h.Seen = &v
@@ -643,5 +648,19 @@ func TestRecentChangesNameEveryAction(t *testing.T) {
 		if actionWords[a.ID] == "" && reauthChanges[a.ID] == "" {
 			t.Errorf("recent changes show the raw action ID %q", a.ID)
 		}
+	}
+}
+
+func TestSkippedSyncShowsReason(t *testing.T) {
+	var data hostsResponse
+	if err := json.Unmarshal(fixture(t, "hosts"), &data); err != nil {
+		t.Fatal(err)
+	}
+	reason := "dirty checkout"
+	seen := data.Generated.Add(-time.Minute)
+	data.Hosts = []hostSummary{{Name: "openclaw", Seen: &seen, Skipped: &reason, Counts: &hostCounts{}, Disk: &disk{Total: 100, Free: 50}}}
+	row := (&Fleet{}).hostList(data).Items[0]
+	if !slices.Contains(row.Badges, badge("Sync skipped", "warn")) || !strings.Contains(row.Meta, "Uncommitted changes in the fleet checkout") {
+		t.Fatalf("got %+v", row)
 	}
 }
