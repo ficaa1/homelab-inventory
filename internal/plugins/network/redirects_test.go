@@ -236,12 +236,11 @@ func TestMapParserSymlinkAndPreMutationProtection(t *testing.T) {
 	if err := os.Symlink(outside, mapA); err != nil {
 		t.Fatal(err)
 	}
-	if h, err := n.openValidatedGatewayMap(gw, true); err == nil {
-		h.Close()
-		t.Fatal("expected open over symlinked domains.map to fail")
+	if err := n.validateGatewayMap(gw); err == nil {
+		t.Fatal("expected symlinked domains.map to fail validation")
 	}
 
-	// Intra-root symlink directory must also be rejected via O_NOFOLLOW.
+	// Symlinked gateway directory must also be rejected.
 	realDir := filepath.Join(n.host.CacheDir(), redirectsSubDir, "otherdir")
 	_ = os.MkdirAll(realDir, 0o755)
 	gwDir := filepath.Join(n.host.CacheDir(), redirectsSubDir, gw.ID)
@@ -249,9 +248,8 @@ func TestMapParserSymlinkAndPreMutationProtection(t *testing.T) {
 	if err := os.Symlink(realDir, gwDir); err != nil {
 		t.Fatal(err)
 	}
-	if h, err := n.openValidatedGatewayMap(gw, true); err == nil {
-		h.Close()
-		t.Fatal("expected open over symlinked gateway directory to fail")
+	if err := n.validateGatewayMap(gw); err == nil {
+		t.Fatal("expected symlinked gateway directory to fail validation")
 	}
 }
 
@@ -594,11 +592,7 @@ func TestRedirectsCriticalSafety(t *testing.T) {
 		gw := redirectGateway{ID: "regiona", Name: "RegionA", IP: "192.0.2.10", Allowlist: true}
 		done := make(chan error, 1)
 		go func() {
-			h, err := n.openValidatedGatewayMap(gw, true)
-			if h != nil {
-				h.Close()
-			}
-			done <- err
+			done <- n.validateGatewayMap(gw)
 		}()
 		select {
 		case err := <-done:

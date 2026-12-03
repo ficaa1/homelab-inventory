@@ -3,7 +3,6 @@ package network
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,16 +12,18 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/ficaa1/homelab-inventory/internal/fsx"
 	"github.com/ficaa1/homelab-inventory/internal/plugin"
 )
 
 const (
-	maxMapFileBytes     = 1 << 20 // 1 MiB cap for domains.map reads
+	maxMapFileBytes     = 1 << 20 // 1 MiB cap for domains.map and vpn-redirects.json
 	maxAppliedFileBytes = 256     // SHA-256 hex receipt written by gateway reloader
 	redirectsSubDir     = "vpn-redirects"
 	mapFileBaseName     = "domains.map"
@@ -30,10 +31,8 @@ const (
 )
 
 type redirectGateway struct {
-	ID        string
-	Name      string
-	IP        string
-	Allowlist bool
+	ID, Name, IP string
+	Allowlist    bool
 }
 
 type storedRedirect struct {
@@ -54,9 +53,7 @@ type adguardRewrite struct {
 	Enabled *bool  `json:"enabled,omitempty"`
 }
 
-func (r adguardRewrite) isEnabled() bool {
-	return r.Enabled == nil || *r.Enabled
-}
+func (r adguardRewrite) isEnabled() bool { return r.Enabled == nil || *r.Enabled }
 
 type adguardRewriteUpdate struct {
 	Target adguardRewrite `json:"target"`
@@ -69,7 +66,7 @@ type redirectGatewayView struct {
 	IP            string `json:"ip"`
 	MapConfigured bool   `json:"mapConfigured"`
 	MapRef        string `json:"mapRef,omitempty"`
-	MapStatus     string `json:"mapStatus"` // "synced", "pending", "drift", "unavailable", "not configured"
+	MapStatus     string `json:"mapStatus"`
 	MapError      string `json:"mapError,omitempty"`
 	ActiveCount   int    `json:"activeCount"`
 	PendingCount  int    `json:"pendingCount"`
@@ -85,7 +82,7 @@ type redirectRuleView struct {
 	Enabled     bool   `json:"enabled"`
 	InAdguard   bool   `json:"inAdguard"`
 	InAllowlist *bool  `json:"inAllowlist"`
-	Status      string `json:"status"` // "active", "pending", "paused", "drift", "conflict", "disabled", "unavailable"
+	Status      string `json:"status"`
 	DriftReason string `json:"driftReason,omitempty"`
 }
 
@@ -100,9 +97,9 @@ type redirectCounts struct {
 }
 
 type redirectsAnswer struct {
-	Status                  string                `json:"status"` // "ok", "not configured", "unavailable", "partial"
+	Status                  string                `json:"status"`
 	Configured              bool                  `json:"configured"`
-	AdguardStatus           string                `json:"adguardStatus"` // "ok", "not configured", "unavailable"
+	AdguardStatus           string                `json:"adguardStatus"`
 	AdguardRewritesDisabled bool                  `json:"adguardRewritesDisabled,omitempty"`
 	Message                 string                `json:"message,omitempty"`
 	Diagnostics             []string              `json:"diagnostics,omitempty"`
@@ -114,6 +111,8 @@ type redirectsAnswer struct {
 	PausedCount             int                   `json:"pausedCount"`
 	DriftCount              int                   `json:"driftCount"`
 }
+
+// ------------------------------------------------------------ validation
 
 func slugGatewayID(name string) string {
 	var b strings.Builder
@@ -135,55 +134,44 @@ func parseRedirectGateways(raw string) ([]redirectGateway, error) {
 	if raw == "" {
 		return nil, nil
 	}
-	parts := strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '\n' })
-	out := make([]redirectGateway, 0, len(parts))
-	seenIP := map[string]bool{}
-	seenID := map[string]bool{}
-	for _, part := range parts {
+	fieldErr := func(msg string) error { return &plugin.FieldError{Key: "vpn_redirect_gateways", Message: msg} }
+	var out []redirectGateway
+	seenIP, seenID := map[string]bool{}, map[string]bool{}
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '\n' }) {
 		entry := strings.TrimSpace(part)
 		if entry == "" {
 			continue
 		}
-		eq := strings.IndexByte(entry, '=')
-		if eq <= 0 || eq == len(entry)-1 {
-			return nil, &plugin.FieldError{Key: "vpn_redirect_gateways", Message: "Use Name=IP or Name=IP:allowlist entries separated by commas"}
+		name, rest, ok := strings.Cut(entry, "=")
+		name, rest = strings.TrimSpace(name), strings.TrimSpace(rest)
+		if !ok || name == "" || rest == "" {
+			return nil, fieldErr("Use Name=IP or Name=IP:allowlist entries separated by commas")
 		}
-		name := strings.TrimSpace(entry[:eq])
-		rest := strings.TrimSpace(entry[eq+1:])
-		if len(name) == 0 || len(name) > 40 || strings.ContainsAny(name, "=:<>\"\r\n\t/\\") {
-			return nil, &plugin.FieldError{Key: "vpn_redirect_gateways", Message: "Gateway name must be 1–40 plain characters without =, :, slashes, quotes or brackets"}
+		if len(name) > 40 || strings.ContainsAny(name, "=:<>\"\r\n\t/\\") {
+			return nil, fieldErr("Gateway name must be 1–40 plain characters without =, :, slashes, quotes or brackets")
 		}
 		id := slugGatewayID(name)
 		if id == "" {
-			return nil, &plugin.FieldError{Key: "vpn_redirect_gateways", Message: "Gateway name must include at least one letter or digit"}
+			return nil, fieldErr("Gateway name must include at least one letter or digit")
 		}
-		ipStr, mode := rest, ""
-		if colon := strings.IndexByte(rest, ':'); colon >= 0 {
-			ipStr = strings.TrimSpace(rest[:colon])
-			mode = strings.ToLower(strings.TrimSpace(rest[colon+1:]))
-		}
-		ip := net.ParseIP(ipStr)
+		ipStr, mode, _ := strings.Cut(rest, ":")
+		ip := net.ParseIP(strings.TrimSpace(ipStr))
 		if ip == nil || ip.To4() == nil {
-			return nil, &plugin.FieldError{Key: "vpn_redirect_gateways", Message: "Use a valid IPv4 address for each gateway (for example RegionA=192.0.2.20)"}
+			return nil, fieldErr("Use a valid IPv4 address for each gateway (for example RegionA=192.0.2.20)")
 		}
 		ipNorm := ip.To4().String()
 		if seenIP[ipNorm] {
-			return nil, &plugin.FieldError{Key: "vpn_redirect_gateways", Message: "Each redirect gateway must use a distinct IPv4 address"}
+			return nil, fieldErr("Each redirect gateway must use a distinct IPv4 address")
 		}
 		if seenID[id] {
-			return nil, &plugin.FieldError{Key: "vpn_redirect_gateways", Message: "Each redirect gateway must use a distinct name"}
+			return nil, fieldErr("Each redirect gateway must use a distinct name")
 		}
-		allowlist := false
-		switch mode {
-		case "":
-		case "allowlist", "map":
-			allowlist = true
-		default:
-			return nil, &plugin.FieldError{Key: "vpn_redirect_gateways", Message: "Use Name=IP or Name=IP:allowlist (allowlist files are staged inside the plugin cache directory)"}
+		mode = strings.ToLower(strings.TrimSpace(mode))
+		if mode != "" && mode != "allowlist" && mode != "map" {
+			return nil, fieldErr("Use Name=IP or Name=IP:allowlist (allowlist files are staged inside the plugin cache directory)")
 		}
-		seenIP[ipNorm] = true
-		seenID[id] = true
-		out = append(out, redirectGateway{ID: id, Name: name, IP: ipNorm, Allowlist: allowlist})
+		seenIP[ipNorm], seenID[id] = true, true
+		out = append(out, redirectGateway{ID: id, Name: name, IP: ipNorm, Allowlist: mode != ""})
 	}
 	return out, nil
 }
@@ -196,27 +184,21 @@ func validateRedirectDomain(raw string) (string, error) {
 	if strings.Contains(d, "://") || strings.ContainsAny(d, "/?#: \t\r\n;\"'\\") {
 		return "", errors.New("Use a domain like example.com or *.example.com (no https://, port or path)")
 	}
-	wild := false
-	check := d
-	if strings.HasPrefix(check, "*.") {
-		wild = true
-		check = check[2:]
-	}
+	check, wild := strings.CutPrefix(d, "*.")
 	if strings.Contains(check, "*") {
 		return "", errors.New("Wildcards are only allowed at the start as *.example.com")
 	}
 	if len(check) > 253 || !strings.Contains(check, ".") || strings.HasPrefix(check, ".") || strings.HasSuffix(check, ".") {
 		return "", errors.New("Use a domain like example.com or *.example.com")
 	}
-	labels := strings.Split(check, ".")
-	for _, l := range labels {
+	for _, l := range strings.Split(check, ".") {
 		if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
-			return "", errors.New("Use letters, digits and hyphens in domain labels")
+			return "", errors.New("Invalid domain label in " + raw)
 		}
 		for i := 0; i < len(l); i++ {
 			c := l[i]
 			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
-				return "", errors.New("Use letters, digits and hyphens in domain labels")
+				return "", errors.New("Invalid character in domain " + raw)
 			}
 		}
 	}
@@ -228,151 +210,24 @@ func validateRedirectDomain(raw string) (string, error) {
 
 func cleanRedirectGroup(raw string) (string, error) {
 	g := strings.TrimSpace(raw)
-	if len([]rune(g)) > 64 {
-		return "", errors.New("Keep site group names to 64 characters or fewer")
+	if len(g) > 64 {
+		return "", errors.New("Group name must be 64 characters or fewer")
 	}
-	if strings.ContainsAny(g, "\r\n<>") {
-		return "", errors.New("Site group name must not contain line breaks or angle brackets")
+	for _, r := range g {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("Group name contains invalid control characters")
+		}
 	}
 	return g, nil
 }
 
-// ------------------------------------------------------------ CacheDir-confined, handle-anchored file helpers
+// ------------------------------------------------------------ CacheDir file I/O
 
-func randomHex(n int) string {
-	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
-}
-
-// openCacheRoot opens Host.CacheDir() as a verified os.Root handle without
-// crossing outside the plugin cache boundary.
-func (n *Network) openCacheRoot(create bool) (*os.Root, error) {
-	dir := n.host.CacheDir()
-	if dir == "" {
-		return nil, errors.New("plugin cache directory is unavailable")
-	}
-	if create {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, err
-		}
-	}
-	return os.OpenRoot(dir)
-}
-
-func openSubRoot(parent *os.Root, name string, create bool, perm os.FileMode) (*os.Root, error) {
-	openDirNoFollow := func() (*os.File, error) {
-		return parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
-	}
-	df, err := openDirNoFollow()
-	if errors.Is(err, os.ErrNotExist) && create {
-		if mkErr := parent.Mkdir(name, perm); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			return nil, mkErr
-		}
-		df, err = openDirNoFollow()
-	}
-	if err != nil {
-		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
-			return nil, errors.New("allowlist directory must be a real non-symlink directory")
-		}
-		return nil, err
-	}
-	defer df.Close()
-	fi1, err := df.Stat()
-	if err != nil || !fi1.IsDir() {
-		return nil, errors.New("allowlist directory must be a real non-symlink directory")
-	}
-	sub, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, err
-	}
-	fi2, err := sub.Stat(".")
-	if err != nil || !os.SameFile(fi1, fi2) {
-		sub.Close()
-		return nil, errors.New("allowlist directory changed while opening")
-	}
-	return sub, nil
-}
-
-// openGatewayRoot returns a single verified os.Root anchored at
-// <CacheDir>/vpn-redirects/<gw.ID>. All subsequent stat/read/write/rename/fsync
-// operations use this single handle, avoiding path-reopen races and preventing
-// any access outside Host.CacheDir().
-func (n *Network) openGatewayRoot(gw redirectGateway, create bool) (*os.Root, error) {
-	if gw.ID == "" || strings.ContainsAny(gw.ID, "/\\.") {
-		return nil, errors.New("invalid gateway identifier")
-	}
-	cacheRoot, err := n.openCacheRoot(create)
-	if err != nil {
-		return nil, err
-	}
-	defer cacheRoot.Close()
-
-	baseRoot, err := openSubRoot(cacheRoot, redirectsSubDir, create, 0o755)
-	if err != nil {
-		return nil, err
-	}
-	defer baseRoot.Close()
-
-	return openSubRoot(baseRoot, gw.ID, create, 0o755)
-}
-
-func writeFileInRootAtomic(root *os.Root, base string, data []byte, perm os.FileMode) error {
-	if existing, err := root.OpenFile(base, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0); err == nil {
-		fi, serr := existing.Stat()
-		existing.Close()
-		if serr != nil || !fi.Mode().IsRegular() {
-			return errors.New("target file must be a regular non-symlink file")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		if errors.Is(err, syscall.ELOOP) {
-			return errors.New("target file must be a regular non-symlink file")
-		}
-		return err
-	}
-	tmpName := ".tmp-" + base + "-" + randomHex(8)
-	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, perm)
-	if err != nil {
-		return err
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = root.Remove(tmpName)
-		}
-	}()
-	if err := f.Chmod(perm); err != nil {
-		f.Close()
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := root.Rename(tmpName, base); err != nil {
-		return err
-	}
-	cleanup = false
-	dirFile, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer dirFile.Close()
-	return dirFile.Sync()
-}
-
-func readBoundedRegularFile(root *os.Root, name string, limit int64) ([]byte, error) {
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+func readRegularFile(path string, limit int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
-			return nil, errors.New("allowlist must be a regular non-symlink file")
+			return nil, errors.New("file must be a regular non-symlink file")
 		}
 		return nil, err
 	}
@@ -382,37 +237,56 @@ func readBoundedRegularFile(root *os.Root, name string, limit int64) ([]byte, er
 		return nil, err
 	}
 	if !fi.Mode().IsRegular() {
-		return nil, errors.New("allowlist must be a regular non-symlink file")
+		return nil, errors.New("file must be a regular non-symlink file")
 	}
 	if fi.Size() > limit {
-		return nil, errors.New("allowlist file exceeds size limit")
+		return nil, errors.New("file exceeds size limit")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(b)) > limit {
-		return nil, errors.New("allowlist file exceeds size limit")
+		return nil, errors.New("file exceeds size limit")
 	}
 	return b, nil
 }
 
-// ------------------------------------------------------------ local state store
+func (n *Network) gatewayDir(gw redirectGateway, create bool) (string, error) {
+	if n.host.CacheDir() == "" {
+		return "", errors.New("plugin cache directory is unavailable")
+	}
+	if gw.ID == "" || strings.ContainsAny(gw.ID, "/\\.") {
+		return "", errors.New("invalid gateway identifier")
+	}
+	base := filepath.Join(n.host.CacheDir(), redirectsSubDir)
+	dir := filepath.Join(base, gw.ID)
+	for _, d := range []string{base, dir} {
+		fi, err := os.Lstat(d)
+		if errors.Is(err, os.ErrNotExist) {
+			if !create {
+				return "", err
+			}
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				return "", err
+			}
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return "", errors.New("allowlist directory must be a real non-symlink directory")
+		}
+	}
+	return dir, nil
+}
 
 func (n *Network) loadStoredState() (storedRedirectFile, int, error) {
 	if n.host.CacheDir() == "" {
 		return storedRedirectFile{Redirects: []storedRedirect{}}, 0, nil
 	}
-	root, err := n.openCacheRoot(false)
-	if errors.Is(err, os.ErrNotExist) {
-		return storedRedirectFile{Redirects: []storedRedirect{}}, 0, nil
-	}
-	if err != nil {
-		return storedRedirectFile{}, 0, err
-	}
-	defer root.Close()
-
-	b, err := readBoundedRegularFile(root, "vpn-redirects.json", maxMapFileBytes)
+	b, err := readRegularFile(filepath.Join(n.host.CacheDir(), "vpn-redirects.json"), maxMapFileBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return storedRedirectFile{Redirects: []storedRedirect{}}, 0, nil
 	}
@@ -423,8 +297,7 @@ func (n *Network) loadStoredState() (storedRedirectFile, int, error) {
 	if err := json.Unmarshal(b, &sf); err != nil {
 		return storedRedirectFile{}, 0, err
 	}
-	cleanRedirects := make([]storedRedirect, 0, len(sf.Redirects))
-	skipped := 0
+	clean, skipped := make([]storedRedirect, 0, len(sf.Redirects)), 0
 	for _, s := range sf.Redirects {
 		dom, derr := validateRedirectDomain(s.Domain)
 		ip := net.ParseIP(strings.TrimSpace(s.GatewayIP))
@@ -433,41 +306,28 @@ func (n *Network) loadStoredState() (storedRedirectFile, int, error) {
 			skipped++
 			continue
 		}
-		s.Domain = dom
-		s.GatewayIP = ip.To4().String()
-		s.Group = grp
-		cleanRedirects = append(cleanRedirects, s)
+		s.Domain, s.GatewayIP, s.Group = dom, ip.To4().String(), grp
+		clean = append(clean, s)
 	}
-	return storedRedirectFile{Redirects: cleanRedirects}, skipped, nil
+	return storedRedirectFile{Redirects: clean}, skipped, nil
 }
 
 func (n *Network) saveStoredState(sf storedRedirectFile) error {
 	if n.host.CacheDir() == "" {
 		return nil
 	}
-	root, err := n.openCacheRoot(true)
-	if err != nil {
+	if err := os.MkdirAll(n.host.CacheDir(), 0o700); err != nil {
 		return err
 	}
-	defer root.Close()
-
 	clean := make([]storedRedirect, 0, len(sf.Redirects))
 	for _, s := range sf.Redirects {
 		dom, err := validateRedirectDomain(s.Domain)
-		if err != nil {
-			continue
-		}
 		ip := net.ParseIP(strings.TrimSpace(s.GatewayIP))
-		if ip == nil || ip.To4() == nil {
+		if err != nil || ip == nil || ip.To4() == nil {
 			continue
 		}
-		grp, err := cleanRedirectGroup(s.Group)
-		if err != nil {
-			grp = ""
-		}
-		s.Domain = dom
-		s.GatewayIP = ip.To4().String()
-		s.Group = grp
+		grp, _ := cleanRedirectGroup(s.Group)
+		s.Domain, s.GatewayIP, s.Group = dom, ip.To4().String(), grp
 		clean = append(clean, s)
 	}
 	sort.Slice(clean, func(i, j int) bool {
@@ -476,8 +336,7 @@ func (n *Network) saveStoredState(sf storedRedirectFile) error {
 		}
 		return clean[i].Domain < clean[j].Domain
 	})
-	sf.Redirects = clean
-	b, err := json.MarshalIndent(sf, "", "  ")
+	b, err := json.MarshalIndent(storedRedirectFile{Redirects: clean}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -485,12 +344,12 @@ func (n *Network) saveStoredState(sf storedRedirectFile) error {
 	if int64(len(data)) > maxMapFileBytes {
 		return errors.New("redirect state exceeds size limit")
 	}
-	return writeFileInRootAtomic(root, "vpn-redirects.json", data, 0o600)
+	return fsx.WriteAtomic(filepath.Join(n.host.CacheDir(), "vpn-redirects.json"), data, 0o600)
 }
 
 // ------------------------------------------------------------ AdGuard Home HTTP API
 
-func (n *Network) adguardReq(ctx context.Context, method, path string, payload any, out any) (int, error) {
+func (n *Network) adguardReq(ctx context.Context, method, path string, payload, out any) (int, error) {
 	base := n.extraText("adguard_url")
 	if base == "" {
 		return 0, errors.New("AdGuard Home URL is not configured")
@@ -510,10 +369,8 @@ func (n *Network) adguardReq(ctx context.Context, method, path string, payload a
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	user := n.extraText("adguard_user")
-	pass := n.extraText("adguard_password")
-	if user != "" || pass != "" {
-		req.SetBasicAuth(user, pass)
+	if u, p := n.extraText("adguard_user"), n.extraText("adguard_password"); u != "" || p != "" {
+		req.SetBasicAuth(u, p)
 	}
 	resp, err := plugin.WithoutRedirects(n.host.HTTP()).Do(req)
 	if err != nil {
@@ -524,11 +381,11 @@ func (n *Network) adguardReq(ctx context.Context, method, path string, payload a
 		return resp.StatusCode, errors.New("AdGuard Home rejected the configured credentials")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, fmt.Errorf("AdGuard Home refused the request (HTTP %d)", resp.StatusCode)
+		return resp.StatusCode, fmt.Errorf("AdGuard Home returned HTTP %d", resp.StatusCode)
 	}
 	if out != nil {
 		if err := json.NewDecoder(io.LimitReader(resp.Body, plugin.MaxHTTPBody)).Decode(out); err != nil {
-			return resp.StatusCode, errors.New("invalid AdGuard Home response")
+			return resp.StatusCode, errors.New("invalid JSON from AdGuard Home")
 		}
 	}
 	return resp.StatusCode, nil
@@ -536,23 +393,18 @@ func (n *Network) adguardReq(ctx context.Context, method, path string, payload a
 
 func (n *Network) adguardRewrites(ctx context.Context) ([]adguardRewrite, error) {
 	var list []adguardRewrite
-	if _, err := n.adguardReq(ctx, http.MethodGet, "/control/rewrite/list", nil, &list); err != nil {
-		return nil, err
-	}
-	return list, nil
+	_, err := n.adguardReq(ctx, http.MethodGet, "/control/rewrite/list", nil, &list)
+	return list, err
 }
 
-// adguardRewritesEnabled queries AdGuard Home's global rewrite toggle when
-// supported. Older versions return 404, which is treated as unknown (nil).
 func (n *Network) adguardRewritesEnabled(ctx context.Context) *bool {
-	var st struct {
-		Enabled *bool `json:"enabled"`
+	var cfg struct {
+		Enabled bool `json:"enabled"`
 	}
-	status, err := n.adguardReq(ctx, http.MethodGet, "/control/rewrite/settings", nil, &st)
-	if err != nil || status != http.StatusOK {
+	if _, err := n.adguardReq(ctx, http.MethodGet, "/control/rewrite/settings", nil, &cfg); err != nil {
 		return nil
 	}
-	return st.Enabled
+	return &cfg.Enabled
 }
 
 func (n *Network) adguardAdd(ctx context.Context, domain, answer string) error {
@@ -561,12 +413,7 @@ func (n *Network) adguardAdd(ctx context.Context, domain, answer string) error {
 	return err
 }
 
-func (n *Network) adguardUpdate(ctx context.Context, target, updated adguardRewrite) (int, error) {
-	return n.adguardReq(ctx, http.MethodPut, "/control/rewrite/update", adguardRewriteUpdate{Target: target, Update: updated}, nil)
-}
-
 func (n *Network) adguardDelete(ctx context.Context, rw adguardRewrite) error {
-	// AdGuard deletes by exact domain and answer.
 	_, err := n.adguardReq(ctx, http.MethodPost, "/control/rewrite/delete", adguardRewrite{Domain: rw.Domain, Answer: rw.Answer}, nil)
 	return err
 }
@@ -574,7 +421,6 @@ func (n *Network) adguardDelete(ctx context.Context, rw adguardRewrite) error {
 func (n *Network) adguardStatus(ctx context.Context) (string, error) {
 	var st struct {
 		Version string `json:"version"`
-		Running bool   `json:"running"`
 	}
 	if _, err := n.adguardReq(ctx, http.MethodGet, "/control/status", nil, &st); err != nil {
 		return "", err
@@ -585,12 +431,12 @@ func (n *Network) adguardStatus(ctx context.Context) (string, error) {
 	return "Connected", nil
 }
 
-// ------------------------------------------------------------ domains.map file helpers
+// ------------------------------------------------------------ domains.map helpers
 
 type mapReadResult struct {
 	exists  bool
 	domains map[string]bool
-	applied bool // true only when sibling domains.map.applied matches the file's SHA-256
+	applied bool
 }
 
 func parseMapBytes(b []byte) (map[string]bool, error) {
@@ -606,16 +452,15 @@ func parseMapBytes(b []byte) (map[string]bool, error) {
 		if !strings.HasSuffix(line, ";") {
 			return nil, errors.New("Unsupported syntax in allowlist file")
 		}
-		line = strings.TrimSpace(strings.TrimSuffix(line, ";"))
-		fields := strings.Fields(line)
+		fields := strings.Fields(strings.TrimSpace(strings.TrimSuffix(line, ";")))
 		if len(fields) != 2 || fields[1] != "1" {
 			return nil, errors.New("Unsupported syntax in allowlist file")
 		}
 		if strings.HasPrefix(fields[0], ".") {
 			return nil, errors.New("Unsupported leading-dot entry in allowlist file; use *.example.com")
 		}
-		dom, verr := validateRedirectDomain(fields[0])
-		if verr != nil {
+		dom, err := validateRedirectDomain(fields[0])
+		if err != nil {
 			return nil, errors.New("Invalid domain entry in allowlist file")
 		}
 		set[dom] = true
@@ -627,21 +472,16 @@ func (n *Network) readGatewayMap(gw redirectGateway) (mapReadResult, error) {
 	if !gw.Allowlist {
 		return mapReadResult{}, nil
 	}
-	root, err := n.openGatewayRoot(gw, false)
+	dir, err := n.gatewayDir(gw, false)
 	if errors.Is(err, os.ErrNotExist) {
-		return mapReadResult{exists: false, domains: map[string]bool{}}, nil
+		return mapReadResult{domains: map[string]bool{}}, nil
 	}
 	if err != nil {
 		return mapReadResult{}, err
 	}
-	defer root.Close()
-	return readMapFromRoot(root)
-}
-
-func readMapFromRoot(root *os.Root) (mapReadResult, error) {
-	b, err := readBoundedRegularFile(root, mapFileBaseName, maxMapFileBytes)
+	b, err := readRegularFile(filepath.Join(dir, mapFileBaseName), maxMapFileBytes)
 	if errors.Is(err, os.ErrNotExist) {
-		return mapReadResult{exists: false, domains: map[string]bool{}}, nil
+		return mapReadResult{domains: map[string]bool{}}, nil
 	}
 	if err != nil {
 		return mapReadResult{}, err
@@ -651,101 +491,67 @@ func readMapFromRoot(root *os.Root) (mapReadResult, error) {
 		return mapReadResult{}, err
 	}
 	sum := sha256.Sum256(b)
-	wantHash := hex.EncodeToString(sum[:])
 	applied := false
-	if ab, aerr := readBoundedRegularFile(root, appliedFileBaseName, maxAppliedFileBytes); aerr == nil {
-		if strings.EqualFold(strings.TrimSpace(string(ab)), wantHash) {
-			applied = true
-		}
+	if ab, err := readRegularFile(filepath.Join(dir, appliedFileBaseName), maxAppliedFileBytes); err == nil {
+		applied = strings.EqualFold(strings.TrimSpace(string(ab)), hex.EncodeToString(sum[:]))
 	}
 	return mapReadResult{exists: true, domains: set, applied: applied}, nil
 }
 
-// gatewayMapHandle keeps a validated gateway os.Root open across the full
-// lifecycle of a mutation (preflight, staging, and finalization) so the path
-// is never closed and reopened between checks and writes.
-type gatewayMapHandle struct {
-	gw   redirectGateway
-	root *os.Root
-}
-
-func (h *gatewayMapHandle) Close() {
-	if h != nil && h.root != nil {
-		_ = h.root.Close()
-		h.root = nil
-	}
-}
-
-// openValidatedGatewayMap opens a gateway's allowlist root and validates any
-// pre-existing domains.map on that handle before a mutation runs.
-func (n *Network) openValidatedGatewayMap(gw redirectGateway, create bool) (*gatewayMapHandle, error) {
+func (n *Network) validateGatewayMap(gw redirectGateway) error {
 	if !gw.Allowlist {
-		return &gatewayMapHandle{gw: gw}, nil
-	}
-	root, err := n.openGatewayRoot(gw, create)
-	if err != nil {
-		return nil, fmt.Errorf("Gateway %s allowlist was not modified: %s", gw.Name, err.Error())
-	}
-	if _, err := readMapFromRoot(root); err != nil {
-		root.Close()
-		return nil, fmt.Errorf("Gateway %s allowlist was not modified: %s", gw.Name, err.Error())
-	}
-	return &gatewayMapHandle{gw: gw, root: root}, nil
-}
-
-func (n *Network) writeGatewayMapHandle(h *gatewayMapHandle, domains []string) error {
-	if h == nil || !h.gw.Allowlist {
 		return nil
 	}
-	if h.root == nil {
-		return errors.New("gateway allowlist handle is not open")
+	if _, err := n.readGatewayMap(gw); err != nil {
+		return fmt.Errorf("Gateway %s allowlist was not modified: %s", gw.Name, err.Error())
 	}
-	// Re-validate existing map on the SAME open handle before replacing it.
-	if _, err := readMapFromRoot(h.root); err != nil {
-		return fmt.Errorf("Gateway %s allowlist was not modified: %s", h.gw.Name, err.Error())
-	}
+	return nil
+}
 
+func (n *Network) syncGatewayMap(gw redirectGateway, stored []storedRedirect) error {
+	if !gw.Allowlist {
+		return nil
+	}
+	if err := n.validateGatewayMap(gw); err != nil {
+		return err
+	}
+	dir, err := n.gatewayDir(gw, true)
+	if err != nil {
+		return fmt.Errorf("Gateway %s allowlist was not modified: %s", gw.Name, err.Error())
+	}
 	uniq := map[string]bool{}
-	sorted := make([]string, 0, len(domains))
-	for _, raw := range domains {
-		norm, verr := validateRedirectDomain(raw)
-		if verr != nil {
-			return errors.New("Refused to write invalid domain to allowlist file")
-		}
-		if uniq[norm] {
+	var sorted []string
+	for _, s := range stored {
+		if s.GatewayIP != gw.IP || !s.Enabled {
 			continue
 		}
-		uniq[norm] = true
-		sorted = append(sorted, norm)
+		norm, err := validateRedirectDomain(s.Domain)
+		if err != nil {
+			return errors.New("Refused to write invalid domain to allowlist file")
+		}
+		if !uniq[norm] {
+			uniq[norm] = true
+			sorted = append(sorted, norm)
+		}
 	}
 	sort.Strings(sorted)
 	var buf bytes.Buffer
 	buf.WriteString("# Managed by homelab-inventory.\n")
 	buf.WriteString("# Exact hostnames (example.com) and subdomain wildcards (*.example.com).\n")
 	for _, d := range sorted {
-		buf.WriteString(d)
-		buf.WriteString(" 1;\n")
+		buf.WriteString(d + " 1;\n")
 	}
 	if int64(buf.Len()) > maxMapFileBytes {
 		return errors.New("allowlist file exceeds size limit")
 	}
-	return writeFileInRootAtomic(h.root, mapFileBaseName, buf.Bytes(), 0o644)
-}
-
-func (n *Network) syncGatewayMapHandle(h *gatewayMapHandle, stored []storedRedirect) error {
-	if h == nil || !h.gw.Allowlist {
+	mapPath := filepath.Join(dir, mapFileBaseName)
+	if cur, err := readRegularFile(mapPath, maxMapFileBytes); err == nil && bytes.Equal(cur, buf.Bytes()) {
 		return nil
 	}
-	active := []string{}
-	for _, s := range stored {
-		if s.GatewayIP == h.gw.IP && s.Enabled {
-			active = append(active, s.Domain)
-		}
-	}
-	return n.writeGatewayMapHandle(h, active)
+	return fsx.WriteAtomic(mapPath, buf.Bytes(), 0o644)
 }
 
-// ------------------------------------------------------------ AdGuard indexing helpers
+// ------------------------------------------------------------ AdGuard index & queries
 
 type agIndex struct {
 	byDomain map[string][]adguardRewrite
@@ -765,15 +571,14 @@ func indexAdguardRewrites(list []adguardRewrite) agIndex {
 	return idx
 }
 
-func (idx agIndex) classify(domain, gwIP string) (enabledMatch bool, disabledMatch bool, conflict bool, matching []adguardRewrite) {
+func (idx agIndex) classify(domain, gwIP string) (enabled, disabled, conflict bool, matching []adguardRewrite) {
 	for _, rw := range idx.byDomain[domain] {
-		ans := strings.TrimSpace(rw.Answer)
-		if ans == gwIP {
+		if strings.TrimSpace(rw.Answer) == gwIP {
 			matching = append(matching, rw)
 			if rw.isEnabled() {
-				enabledMatch = true
+				enabled = true
 			} else {
-				disabledMatch = true
+				disabled = true
 			}
 		} else if rw.isEnabled() {
 			conflict = true
@@ -781,8 +586,6 @@ func (idx agIndex) classify(domain, gwIP string) (enabledMatch bool, disabledMat
 	}
 	return
 }
-
-// ------------------------------------------------------------ state & queries
 
 func (n *Network) gatewayByIP(ip string) (redirectGateway, bool) {
 	for _, gw := range n.redirectGateways {
@@ -793,15 +596,6 @@ func (n *Network) gatewayByIP(ip string) (redirectGateway, bool) {
 	return redirectGateway{}, false
 }
 
-func (n *Network) redirectsAnswer(ctx context.Context) redirectsAnswer {
-	n.redirectMu.Lock()
-	defer n.redirectMu.Unlock()
-	return n.redirectsLocked(ctx)
-}
-
-// importUnstoredAdguardRewrites merges unmanaged AdGuard entries pointing at
-// configured gateways into byKey. Using agIdx.classify ensures any live enabled
-// copy marks the imported rule enabled regardless of duplicate ordering.
 func importUnstoredAdguardRewrites(agIdx agIndex, gwIPs map[string]bool, byKey map[string]storedRedirect, now time.Time) {
 	for dom, entries := range agIdx.byDomain {
 		seenIP := map[string]bool{}
@@ -811,37 +605,35 @@ func importUnstoredAdguardRewrites(agIdx agIndex, gwIPs map[string]bool, byKey m
 				continue
 			}
 			seenIP[ip] = true
-			key := dom + "|" + ip
-			if _, exists := byKey[key]; exists {
+			if _, exists := byKey[dom+"|"+ip]; exists {
 				continue
 			}
-			enMatch, _, _, _ := agIdx.classify(dom, ip)
-			byKey[key] = storedRedirect{
-				Domain:    dom,
-				GatewayIP: ip,
-				Enabled:   enMatch,
-				UpdatedAt: now,
-			}
+			en, _, _, _ := agIdx.classify(dom, ip)
+			byKey[dom+"|"+ip] = storedRedirect{Domain: dom, GatewayIP: ip, Enabled: en, UpdatedAt: now}
 		}
 	}
 }
 
+func (n *Network) redirectsAnswer(ctx context.Context) redirectsAnswer {
+	n.redirectMu.Lock()
+	defer n.redirectMu.Unlock()
+	return n.redirectsLocked(ctx)
+}
+
 func (n *Network) redirectsLocked(ctx context.Context) redirectsAnswer {
-	now := n.host.Now().UTC()
 	out := redirectsAnswer{
-		Status:        "not configured",
-		AdguardStatus: "not configured",
-		GeneratedAt:   now,
-		Gateways:      []redirectGatewayView{},
-		Redirects:     []redirectRuleView{},
+		Status: "not configured", AdguardStatus: "not configured",
+		GeneratedAt: n.host.Now().UTC(),
+		Gateways:    []redirectGatewayView{}, Redirects: []redirectRuleView{},
 	}
 	adguardURL := n.extraText("adguard_url")
 	if adguardURL == "" || len(n.redirectGateways) == 0 {
-		if adguardURL == "" && len(n.redirectGateways) == 0 {
+		switch {
+		case adguardURL == "" && len(n.redirectGateways) == 0:
 			out.Message = "Configure AdGuard Home and at least one redirect gateway in Admin → Plugins → Network."
-		} else if adguardURL == "" {
+		case adguardURL == "":
 			out.Message = "Set the AdGuard Home URL in Admin → Plugins → Network."
-		} else {
+		default:
 			out.Message = "Add at least one redirect gateway (Name=IP) in Admin → Plugins → Network."
 		}
 		return out
@@ -850,7 +642,7 @@ func (n *Network) redirectsLocked(ctx context.Context) redirectsAnswer {
 
 	sf, invalidStored, err := n.loadStoredState()
 	if err != nil {
-		sf = storedRedirectFile{Redirects: []storedRedirect{}}
+		sf = storedRedirectFile{}
 		out.Diagnostics = append(out.Diagnostics, "Saved redirect metadata could not be read.")
 	} else if invalidStored > 0 {
 		out.Diagnostics = append(out.Diagnostics, fmt.Sprintf("Skipped %d invalid saved redirect entries.", invalidStored))
@@ -860,31 +652,37 @@ func (n *Network) redirectsLocked(ctx context.Context) redirectsAnswer {
 		storedByKey[s.Domain+"|"+s.GatewayIP] = s
 	}
 
-	gwByIP := map[string]redirectGateway{}
-	mapRes := map[string]mapReadResult{}
-	mapErrs := map[string]string{}
-	for _, gw := range n.redirectGateways {
-		gwByIP[gw.IP] = gw
+	gwByIP, gwIPs := map[string]redirectGateway{}, map[string]bool{}
+	mapRes, mapErrs := map[string]mapReadResult{}, map[string]string{}
+	gwViews, gwIndex := make([]redirectGatewayView, 0, len(n.redirectGateways)), map[string]int{}
+	for i, gw := range n.redirectGateways {
+		gwByIP[gw.IP], gwIPs[gw.IP], gwIndex[gw.IP] = gw, true, i
+		ms, me, mref := "not configured", "", ""
 		if gw.Allowlist {
-			mr, merr := n.readGatewayMap(gw)
-			if merr != nil {
-				mapErrs[gw.IP] = merr.Error()
+			mref = redirectsSubDir + "/" + gw.ID + "/" + mapFileBaseName
+			if mr, merr := n.readGatewayMap(gw); merr != nil {
+				mapErrs[gw.IP], ms, me = merr.Error(), "unavailable", merr.Error()
 			} else {
 				mapRes[gw.IP] = mr
+				if mr.exists && mr.applied {
+					ms = "synced"
+				} else {
+					ms = "pending"
+				}
 			}
 		}
+		gwViews = append(gwViews, redirectGatewayView{
+			ID: gw.ID, Name: n.text(gw.Name), IP: gw.IP,
+			MapConfigured: gw.Allowlist, MapRef: mref, MapStatus: ms, MapError: me,
+		})
 	}
 
-	rewrites, agErr := n.adguardRewrites(ctx)
 	var agIdx agIndex
-	if agErr != nil {
-		out.AdguardStatus = "unavailable"
-		out.Status = "unavailable"
-		out.Message = agErr.Error()
+	if rewrites, agErr := n.adguardRewrites(ctx); agErr != nil {
+		out.AdguardStatus, out.Status, out.Message = "unavailable", "unavailable", agErr.Error()
 	} else {
-		out.AdguardStatus = "ok"
-		out.Status = "ok"
-		if globalEn := n.adguardRewritesEnabled(ctx); globalEn != nil && !*globalEn {
+		out.AdguardStatus, out.Status = "ok", "ok"
+		if en := n.adguardRewritesEnabled(ctx); en != nil && !*en {
 			out.AdguardRewritesDisabled = true
 			out.Diagnostics = append(out.Diagnostics, "AdGuard Home DNS rewrites are globally disabled.")
 		}
@@ -892,54 +690,12 @@ func (n *Network) redirectsLocked(ctx context.Context) redirectsAnswer {
 		if agIdx.invalid > 0 {
 			out.Diagnostics = append(out.Diagnostics, fmt.Sprintf("Skipped %d AdGuard rewrite entries with invalid hostnames.", agIdx.invalid))
 		}
-		gwIPs := map[string]bool{}
-		for ip := range gwByIP {
-			gwIPs[ip] = true
-		}
 		importUnstoredAdguardRewrites(agIdx, gwIPs, storedByKey, time.Time{})
 	}
 
-	gwViews := make([]redirectGatewayView, 0, len(n.redirectGateways))
-	gwIndex := map[string]int{}
-	for i, gw := range n.redirectGateways {
-		ms := "not configured"
-		me := ""
-		mref := ""
-		if gw.Allowlist {
-			mref = redirectsSubDir + "/" + gw.ID + "/" + mapFileBaseName
-			if e, bad := mapErrs[gw.IP]; bad {
-				ms = "unavailable"
-				me = e
-			} else if !mapRes[gw.IP].exists {
-				ms = "pending"
-			} else if mapRes[gw.IP].applied {
-				ms = "synced"
-			} else {
-				ms = "pending"
-			}
-		}
-		gwViews = append(gwViews, redirectGatewayView{
-			ID:            gw.ID,
-			Name:          n.text(gw.Name),
-			IP:            gw.IP,
-			MapConfigured: gw.Allowlist,
-			MapRef:        mref,
-			MapStatus:     ms,
-			MapError:      me,
-		})
-		gwIndex[gw.IP] = i
-	}
-
-	keys := make([]string, 0, len(storedByKey))
-	for k := range storedByKey {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	rules := make([]redirectRuleView, 0, len(keys))
 	knownMapDomains := map[string]map[string]bool{}
-	for _, k := range keys {
-		sr := storedByKey[k]
+	rules := make([]redirectRuleView, 0, len(storedByKey))
+	for _, sr := range storedByKey {
 		gw, ok := gwByIP[sr.GatewayIP]
 		if !ok {
 			continue
@@ -949,46 +705,38 @@ func (n *Network) redirectsLocked(ctx context.Context) redirectsAnswer {
 		}
 		knownMapDomains[gw.IP][sr.Domain] = true
 
-		enAG, disAG, conflict := false, false, false
+		var enAG, disAG, conflict bool
 		if out.AdguardStatus == "ok" {
 			enAG, disAG, conflict, _ = agIdx.classify(sr.Domain, gw.IP)
 		}
 
 		var inMap *bool
-		mapDrift := false
-		mapReason := ""
-		mapPendingReload := false
-		if gw.Allowlist && mapErrs[gw.IP] == "" {
-			present := mapRes[gw.IP].domains[sr.Domain]
-			inMap = &present
-			if sr.Enabled && !present {
-				mapDrift = true
-				mapReason = "Missing from allowlist"
-			} else if !sr.Enabled && present {
-				mapDrift = true
-				mapReason = "Still present in allowlist"
-			} else if sr.Enabled && present && !mapRes[gw.IP].applied {
-				mapPendingReload = true
-			}
-		}
-
-		reasons := []string{}
-		agDrift := false
+		var mapDrift, mapPendingReload bool
+		var reasons []string
 		if out.AdguardStatus == "ok" {
 			if sr.Enabled && !enAG {
-				agDrift = true
 				if disAG {
 					reasons = append(reasons, "Disabled in AdGuard")
 				} else {
 					reasons = append(reasons, "Missing from AdGuard")
 				}
 			} else if !sr.Enabled && enAG {
-				agDrift = true
 				reasons = append(reasons, "Still active in AdGuard")
 			}
 		}
-		if mapDrift && mapReason != "" {
-			reasons = append(reasons, mapReason)
+		agDrift := len(reasons) > 0
+		if gw.Allowlist && mapErrs[gw.IP] == "" {
+			present := mapRes[gw.IP].domains[sr.Domain]
+			inMap = &present
+			if sr.Enabled && !present {
+				mapDrift = true
+				reasons = append(reasons, "Missing from allowlist")
+			} else if !sr.Enabled && present {
+				mapDrift = true
+				reasons = append(reasons, "Still present in allowlist")
+			} else if sr.Enabled && present && !mapRes[gw.IP].applied {
+				mapPendingReload = true
+			}
 		}
 		if conflict {
 			reasons = append(reasons, "Conflicting AdGuard rewrite points to another target")
@@ -1001,24 +749,23 @@ func (n *Network) redirectsLocked(ctx context.Context) redirectsAnswer {
 		}
 
 		status := "paused"
-		if conflict {
+		switch {
+		case conflict:
 			status = "conflict"
-		} else if agDrift || mapDrift {
+		case agDrift || mapDrift:
 			status = "drift"
-		} else if sr.Enabled {
-			switch {
-			case out.AdguardStatus != "ok":
-				status = "unavailable"
-				if len(reasons) == 0 {
-					reasons = append(reasons, "AdGuard status unverified")
-				}
-			case out.AdguardRewritesDisabled:
-				status = "disabled"
-			case mapPendingReload || (gw.Allowlist && mapErrs[gw.IP] != ""):
-				status = "pending"
-			default:
-				status = "active"
+		case !sr.Enabled:
+		case out.AdguardStatus != "ok":
+			status = "unavailable"
+			if len(reasons) == 0 {
+				reasons = append(reasons, "AdGuard status unverified")
 			}
+		case out.AdguardRewritesDisabled:
+			status = "disabled"
+		case mapPendingReload || (gw.Allowlist && mapErrs[gw.IP] != ""):
+			status = "pending"
+		default:
+			status = "active"
 		}
 
 		idx := gwIndex[gw.IP]
@@ -1032,10 +779,7 @@ func (n *Network) redirectsLocked(ctx context.Context) redirectsAnswer {
 		case "paused":
 			gwViews[idx].PausedCount++
 			out.PausedCount++
-		case "disabled":
-			gwViews[idx].DriftCount++
-			out.DriftCount++
-		case "drift", "conflict":
+		case "disabled", "drift", "conflict":
 			gwViews[idx].DriftCount++
 			out.DriftCount++
 			if mapDrift && (gwViews[idx].MapStatus == "synced" || gwViews[idx].MapStatus == "pending") {
@@ -1043,131 +787,85 @@ func (n *Network) redirectsLocked(ctx context.Context) redirectsAnswer {
 			}
 		}
 		rules = append(rules, redirectRuleView{
-			Domain:      n.text(sr.Domain),
-			GatewayIP:   gw.IP,
-			GatewayName: n.text(gw.Name),
-			Group:       n.text(sr.Group),
-			Enabled:     sr.Enabled,
-			InAdguard:   enAG,
-			InAllowlist: inMap,
-			Status:      status,
-			DriftReason: strings.Join(reasons, " · "),
+			Domain: n.text(sr.Domain), GatewayIP: gw.IP, GatewayName: n.text(gw.Name),
+			Group: n.text(sr.Group), Enabled: sr.Enabled, InAdguard: enAG,
+			InAllowlist: inMap, Status: status, DriftReason: strings.Join(reasons, " · "),
 		})
 	}
 
-	// Flag untracked domains sitting in domains.map (paused rules already accounted for above).
 	for i, gw := range n.redirectGateways {
-		if !gw.Allowlist || mapErrs[gw.IP] != "" {
-			continue
-		}
-		extra := 0
-		for dom := range mapRes[gw.IP].domains {
-			if !knownMapDomains[gw.IP][dom] {
-				extra++
+		if gw.Allowlist && mapErrs[gw.IP] == "" {
+			extra := 0
+			for dom := range mapRes[gw.IP].domains {
+				if !knownMapDomains[gw.IP][dom] {
+					extra++
+				}
+			}
+			if extra > 0 {
+				gwViews[i].MapStatus = "drift"
+				gwViews[i].DriftCount += extra
+				out.DriftCount += extra
 			}
 		}
-		if extra > 0 {
-			gwViews[i].MapStatus = "drift"
-			gwViews[i].DriftCount += extra
-			out.DriftCount += extra
-		}
-	}
-
-	if out.Status == "ok" {
-		for _, g := range gwViews {
-			if g.MapStatus == "unavailable" {
-				out.Status = "partial"
-				break
-			}
+		if out.Status == "ok" && gwViews[i].MapStatus == "unavailable" {
+			out.Status = "partial"
 		}
 	}
 
 	sort.Slice(rules, func(i, j int) bool {
 		gi, gj := strings.ToLower(rules[i].Group), strings.ToLower(rules[j].Group)
 		if gi != gj {
-			if gi == "" {
-				return false
-			}
-			if gj == "" {
-				return true
-			}
-			return gi < gj
+			return gi != "" && (gj == "" || gi < gj)
 		}
 		if rules[i].GatewayName != rules[j].GatewayName {
 			return rules[i].GatewayName < rules[j].GatewayName
 		}
 		return rules[i].Domain < rules[j].Domain
 	})
-
-	out.Gateways = gwViews
-	out.Redirects = rules
+	out.Gateways, out.Redirects = gwViews, rules
 	return out
 }
 
 func (n *Network) redirectSummary(ctx context.Context) redirectCounts {
 	r := n.remember(ctx, "redirects", func() any { return n.redirectsAnswer(ctx) }).(redirectsAnswer)
 	return redirectCounts{
-		Status:     r.Status,
-		Configured: r.Configured,
-		Active:     r.ActiveCount,
-		Pending:    r.PendingCount,
-		Paused:     r.PausedCount,
-		Drift:      r.DriftCount,
-		Gateways:   len(r.Gateways),
+		Status: r.Status, Configured: r.Configured,
+		Active: r.ActiveCount, Pending: r.PendingCount, Paused: r.PausedCount, Drift: r.DriftCount,
+		Gateways: len(r.Gateways),
 	}
 }
 
 // ------------------------------------------------------------ mutations
 
-type addRedirectsRequest struct {
-	Domains   []string `json:"domains"`
-	Domain    string   `json:"domain"`
-	GatewayIP string   `json:"gatewayIp"`
-	Group     string   `json:"group"`
-}
-
-type updateRedirectRequest struct {
-	Domain       string  `json:"domain"`
-	NewDomain    string  `json:"newDomain"`
-	GatewayIP    string  `json:"gatewayIp"`
-	NewGatewayIP string  `json:"newGatewayIp"`
-	Enabled      *bool   `json:"enabled"`
-	Group        *string `json:"group"`
-}
-
-type deleteRedirectRequest struct {
-	Domain    string `json:"domain"`
-	GatewayIP string `json:"gatewayIp"`
-}
-
 func decodeStrictJSON(body []byte, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return errors.New("expected one JSON object")
-	}
-	if dec.Decode(new(any)) != io.EOF {
+	if err := dec.Decode(dst); err != nil || dec.Decode(new(any)) != io.EOF {
 		return errors.New("expected one JSON object")
 	}
 	return nil
 }
 
-func (n *Network) mergeExistingFromAdguard(ctx context.Context, sf storedRedirectFile) ([]storedRedirect, agIndex, error) {
+func (n *Network) loadAndMergeRedirects(ctx context.Context) (storedRedirectFile, map[string]storedRedirect, agIndex, int, error) {
+	sf, _, err := n.loadStoredState()
+	if err != nil {
+		return storedRedirectFile{}, nil, agIndex{}, 500, errors.New("Could not read saved redirects")
+	}
 	rewrites, err := n.adguardRewrites(ctx)
 	if err != nil {
-		return nil, agIndex{}, err
+		return storedRedirectFile{}, nil, agIndex{}, 502, err
 	}
 	agIdx := indexAdguardRewrites(rewrites)
-	gwSet := map[string]bool{}
+	gwSet := make(map[string]bool, len(n.redirectGateways))
 	for _, gw := range n.redirectGateways {
 		gwSet[gw.IP] = true
 	}
-	byKey := map[string]storedRedirect{}
+	byKey := make(map[string]storedRedirect, len(sf.Redirects))
 	for _, s := range sf.Redirects {
 		byKey[s.Domain+"|"+s.GatewayIP] = s
 	}
 	importUnstoredAdguardRewrites(agIdx, gwSet, byKey, n.host.Now().UTC())
-	return mapValues(byKey), agIdx, nil
+	return sf, byKey, agIdx, 0, nil
 }
 
 func (n *Network) clearRedirectCache() {
@@ -1184,34 +882,32 @@ func mapValues(m map[string]storedRedirect) []storedRedirect {
 	return out
 }
 
-// ensureAdguardEnabled preserves any already-enabled matching entry (avoiding
-// AdGuard's delete-by-domain-and-answer removing a live copy), uses PUT
-// /control/rewrite/update when a single disabled entry exists, and falls back
-// to add when absent.
+// ensureAdguardEnabled preserves any live enabled copy (AdGuard deletes by
+// domain+answer regardless of enabled flag), re-enables a single disabled copy
+// via PUT /control/rewrite/update, and falls back to add when absent.
 func (n *Network) ensureAdguardEnabled(ctx context.Context, dom, gwIP string, agIdx agIndex) error {
 	enMatch, disMatch, _, matching := agIdx.classify(dom, gwIP)
 	if enMatch {
-		// An enabled rewrite already points dom -> gwIP; never call delete here
-		// because AdGuard deletes by (domain, answer) regardless of enabled flag.
 		return nil
 	}
 	if disMatch && len(matching) == 1 {
 		en := true
-		status, err := n.adguardUpdate(ctx, matching[0], adguardRewrite{Domain: matching[0].Domain, Answer: gwIP, Enabled: &en})
+		status, err := n.adguardReq(ctx, http.MethodPut, "/control/rewrite/update", adguardRewriteUpdate{
+			Target: matching[0],
+			Update: adguardRewrite{Domain: matching[0].Domain, Answer: gwIP, Enabled: &en},
+		}, nil)
 		if err == nil {
 			return nil
 		}
 		if status != http.StatusNotFound && status != http.StatusMethodNotAllowed {
 			return err
 		}
-		// Legacy AdGuard without /control/rewrite/update: delete disabled copy then add.
 		if derr := n.adguardDelete(ctx, matching[0]); derr != nil {
 			return derr
 		}
 		return n.adguardAdd(ctx, dom, gwIP)
 	}
 	if disMatch {
-		// Multiple disabled copies and no live copy: delete disabled copies and add one enabled rewrite.
 		for _, rw := range matching {
 			if derr := n.adguardDelete(ctx, rw); derr != nil {
 				return derr
@@ -1225,23 +921,30 @@ func (n *Network) ensureAdguardAbsent(ctx context.Context, dom, gwIP string, agI
 	_, _, _, matching := agIdx.classify(dom, gwIP)
 	seen := map[string]bool{}
 	for _, rw := range matching {
-		pair := rw.Domain + "|" + rw.Answer
-		if seen[pair] {
-			continue
-		}
-		seen[pair] = true
-		if err := n.adguardDelete(ctx, rw); err != nil {
-			return err
+		if pair := rw.Domain + "|" + rw.Answer; !seen[pair] {
+			seen[pair] = true
+			if err := n.adguardDelete(ctx, rw); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
+func (n *Network) redirectsConfigured() bool {
+	return n.extraText("adguard_url") != "" && len(n.redirectGateways) > 0
+}
+
 func (n *Network) addRedirects(ctx context.Context, body []byte) (plugin.APIResponse, error) {
-	if n.extraText("adguard_url") == "" || len(n.redirectGateways) == 0 {
+	if !n.redirectsConfigured() {
 		return jsonAnswer(409, map[string]string{"error": "Configure AdGuard Home and a redirect gateway in Admin → Plugins → Network first"})
 	}
-	var req addRedirectsRequest
+	var req struct {
+		Domains   []string `json:"domains"`
+		Domain    string   `json:"domain"`
+		GatewayIP string   `json:"gatewayIp"`
+		Group     string   `json:"group"`
+	}
 	if err := decodeStrictJSON(body, &req); err != nil {
 		return jsonAnswer(400, map[string]string{"error": err.Error()})
 	}
@@ -1263,12 +966,11 @@ func (n *Network) addRedirects(ctx context.Context, body []byte) (plugin.APIResp
 	if len(rawDomains) > 50 {
 		return jsonAnswer(422, map[string]string{"error": "Add up to 50 domains at a time"})
 	}
-	domains := make([]string, 0, len(rawDomains))
-	seen := map[string]bool{}
+	domains, seen := make([]string, 0, len(rawDomains)), map[string]bool{}
 	for _, raw := range rawDomains {
-		d, derr := validateRedirectDomain(raw)
-		if derr != nil {
-			return jsonAnswer(422, map[string]string{"error": derr.Error()})
+		d, err := validateRedirectDomain(raw)
+		if err != nil {
+			return jsonAnswer(422, map[string]string{"error": err.Error()})
 		}
 		if !seen[d] {
 			seen[d] = true
@@ -1280,29 +982,15 @@ func (n *Network) addRedirects(ctx context.Context, body []byte) (plugin.APIResp
 	defer n.redirectMu.Unlock()
 	defer n.clearRedirectCache()
 
-	// Open and validate any existing allowlist once for the full request lifecycle.
-	gwHandle, err := n.openValidatedGatewayMap(gw, true)
-	if err != nil {
+	if err := n.validateGatewayMap(gw); err != nil {
 		return jsonAnswer(409, map[string]string{"error": err.Error()})
 	}
-	defer gwHandle.Close()
-
-	sf, _, err := n.loadStoredState()
+	sf, byKey, agIdx, code, err := n.loadAndMergeRedirects(ctx)
 	if err != nil {
-		return jsonAnswer(500, map[string]string{"error": "Could not read saved redirects"})
+		return jsonAnswer(code, map[string]string{"error": err.Error()})
 	}
-	merged, agIdx, err := n.mergeExistingFromAdguard(ctx, sf)
-	if err != nil {
-		return jsonAnswer(502, map[string]string{"error": err.Error()})
-	}
-	byKey := map[string]storedRedirect{}
-	for _, s := range merged {
-		byKey[s.Domain+"|"+s.GatewayIP] = s
-	}
-
-	// Reject conflicts before mutating anything.
 	for _, d := range domains {
-		for _, s := range merged {
+		for _, s := range byKey {
 			if s.Domain == d && s.GatewayIP != gw.IP {
 				return jsonAnswer(409, map[string]string{"error": "Domain " + d + " is already configured on another VPN gateway"})
 			}
@@ -1313,19 +1001,16 @@ func (n *Network) addRedirects(ctx context.Context, body []byte) (plugin.APIResp
 	}
 
 	now := n.host.Now().UTC()
-	planned := map[string]storedRedirect{}
+	planned := make(map[string]storedRedirect, len(byKey)+len(domains))
 	for k, v := range byKey {
 		planned[k] = v
 	}
 	for _, d := range domains {
 		planned[d+"|"+gw.IP] = storedRedirect{Domain: d, GatewayIP: gw.IP, Group: group, Enabled: true, UpdatedAt: now}
 	}
-
-	// Stage the allowlist before enabling live DNS.
-	if err := n.syncGatewayMapHandle(gwHandle, mapValues(planned)); err != nil {
+	if err := n.syncGatewayMap(gw, mapValues(planned)); err != nil {
 		return jsonAnswer(502, map[string]string{"error": "Could not stage the SNI proxy allowlist: " + err.Error()})
 	}
-
 	applied := 0
 	for _, d := range domains {
 		if err := n.ensureAdguardEnabled(ctx, d, gw.IP, agIdx); err != nil {
@@ -1333,16 +1018,10 @@ func (n *Network) addRedirects(ctx context.Context, body []byte) (plugin.APIResp
 				sf.Redirects = mapValues(byKey)
 				_ = n.saveStoredState(sf)
 			}
-			_ = n.syncGatewayMapHandle(gwHandle, mapValues(byKey))
+			_ = n.syncGatewayMap(gw, mapValues(byKey))
 			return jsonAnswer(502, map[string]string{"error": err.Error()})
 		}
-		byKey[d+"|"+gw.IP] = storedRedirect{
-			Domain:    d,
-			GatewayIP: gw.IP,
-			Group:     group,
-			Enabled:   true,
-			UpdatedAt: now,
-		}
+		byKey[d+"|"+gw.IP] = storedRedirect{Domain: d, GatewayIP: gw.IP, Group: group, Enabled: true, UpdatedAt: now}
 		applied++
 	}
 	sf.Redirects = mapValues(byKey)
@@ -1353,10 +1032,17 @@ func (n *Network) addRedirects(ctx context.Context, body []byte) (plugin.APIResp
 }
 
 func (n *Network) updateRedirect(ctx context.Context, body []byte) (plugin.APIResponse, error) {
-	if n.extraText("adguard_url") == "" || len(n.redirectGateways) == 0 {
+	if !n.redirectsConfigured() {
 		return jsonAnswer(409, map[string]string{"error": "Configure AdGuard Home and a redirect gateway in Admin → Plugins → Network first"})
 	}
-	var req updateRedirectRequest
+	var req struct {
+		Domain       string  `json:"domain"`
+		NewDomain    string  `json:"newDomain"`
+		GatewayIP    string  `json:"gatewayIp"`
+		NewGatewayIP string  `json:"newGatewayIp"`
+		Enabled      *bool   `json:"enabled"`
+		Group        *string `json:"group"`
+	}
 	if err := decodeStrictJSON(body, &req); err != nil {
 		return jsonAnswer(400, map[string]string{"error": err.Error()})
 	}
@@ -1366,8 +1052,7 @@ func (n *Network) updateRedirect(ctx context.Context, body []byte) (plugin.APIRe
 	}
 	targetDom := dom
 	if strings.TrimSpace(req.NewDomain) != "" {
-		targetDom, err = validateRedirectDomain(req.NewDomain)
-		if err != nil {
+		if targetDom, err = validateRedirectDomain(req.NewDomain); err != nil {
 			return jsonAnswer(422, map[string]string{"error": err.Error()})
 		}
 	}
@@ -1376,17 +1061,16 @@ func (n *Network) updateRedirect(ctx context.Context, body []byte) (plugin.APIRe
 		return jsonAnswer(422, map[string]string{"error": "Choose one of the configured redirect gateways"})
 	}
 	targetGW := oldGW
-	if strings.TrimSpace(req.NewGatewayIP) != "" && strings.TrimSpace(req.NewGatewayIP) != oldGW.IP {
-		targetGW, ok = n.gatewayByIP(strings.TrimSpace(req.NewGatewayIP))
-		if !ok {
+	if ng := strings.TrimSpace(req.NewGatewayIP); ng != "" && ng != oldGW.IP {
+		if targetGW, ok = n.gatewayByIP(ng); !ok {
 			return jsonAnswer(422, map[string]string{"error": "Choose one of the configured redirect gateways"})
 		}
 	}
 	var newGroup *string
 	if req.Group != nil {
-		g, gerr := cleanRedirectGroup(*req.Group)
-		if gerr != nil {
-			return jsonAnswer(422, map[string]string{"error": gerr.Error()})
+		g, err := cleanRedirectGroup(*req.Group)
+		if err != nil {
+			return jsonAnswer(422, map[string]string{"error": err.Error()})
 		}
 		newGroup = &g
 	}
@@ -1395,44 +1079,27 @@ func (n *Network) updateRedirect(ctx context.Context, body []byte) (plugin.APIRe
 	defer n.redirectMu.Unlock()
 	defer n.clearRedirectCache()
 
-	// Open and validate affected gateway allowlist handles once and keep them
-	// open across staging, DNS mutation, and finalization.
-	oldHandle, err := n.openValidatedGatewayMap(oldGW, true)
-	if err != nil {
+	if err := n.validateGatewayMap(oldGW); err != nil {
 		return jsonAnswer(409, map[string]string{"error": err.Error()})
 	}
-	defer oldHandle.Close()
-	targetHandle := oldHandle
 	if targetGW.IP != oldGW.IP {
-		targetHandle, err = n.openValidatedGatewayMap(targetGW, true)
-		if err != nil {
+		if err := n.validateGatewayMap(targetGW); err != nil {
 			return jsonAnswer(409, map[string]string{"error": err.Error()})
 		}
-		defer targetHandle.Close()
 	}
-
-	sf, _, err := n.loadStoredState()
+	sf, byKey, agIdx, code, err := n.loadAndMergeRedirects(ctx)
 	if err != nil {
-		return jsonAnswer(500, map[string]string{"error": "Could not read saved redirects"})
-	}
-	merged, agIdx, err := n.mergeExistingFromAdguard(ctx, sf)
-	if err != nil {
-		return jsonAnswer(502, map[string]string{"error": err.Error()})
-	}
-	byKey := map[string]storedRedirect{}
-	for _, s := range merged {
-		byKey[s.Domain+"|"+s.GatewayIP] = s
+		return jsonAnswer(code, map[string]string{"error": err.Error()})
 	}
 	oldKey := dom + "|" + oldGW.IP
 	cur, exists := byKey[oldKey]
 	if !exists {
 		return jsonAnswer(404, map[string]string{"error": "Redirect not found"})
 	}
-	nextEnabled := cur.Enabled
+	nextEnabled, nextGroup := cur.Enabled, cur.Group
 	if req.Enabled != nil {
 		nextEnabled = *req.Enabled
 	}
-	nextGroup := cur.Group
 	if newGroup != nil {
 		nextGroup = *newGroup
 	}
@@ -1450,44 +1117,32 @@ func (n *Network) updateRedirect(ctx context.Context, body []byte) (plugin.APIRe
 	if nextEnabled {
 		for _, rw := range agIdx.byDomain[targetDom] {
 			ans := strings.TrimSpace(rw.Answer)
-			if !rw.isEnabled() || ans == targetGW.IP || (targetDom == dom && ans == oldGW.IP) {
-				continue
+			if rw.isEnabled() && ans != targetGW.IP && !(targetDom == dom && ans == oldGW.IP) {
+				return jsonAnswer(409, map[string]string{"error": "Domain " + targetDom + " already has an AdGuard rewrite pointing to a different address"})
 			}
-			return jsonAnswer(409, map[string]string{"error": "Domain " + targetDom + " already has an AdGuard rewrite pointing to a different address"})
 		}
 	}
 
 	now := n.host.Now().UTC()
-	// 1. Stage destination allowlist before switching live DNS.
 	if nextEnabled && targetGW.Allowlist {
-		preMap := map[string]storedRedirect{}
+		preMap := make(map[string]storedRedirect, len(byKey)+1)
 		for k, v := range byKey {
 			preMap[k] = v
 		}
 		preMap[newKey] = storedRedirect{Domain: targetDom, GatewayIP: targetGW.IP, Group: nextGroup, Enabled: true, UpdatedAt: now}
-		if err := n.syncGatewayMapHandle(targetHandle, mapValues(preMap)); err != nil {
+		if err := n.syncGatewayMap(targetGW, mapValues(preMap)); err != nil {
 			return jsonAnswer(502, map[string]string{"error": "Could not prepare target gateway allowlist: " + err.Error()})
 		}
 	}
-
-	// 2. Add-before-delete on rename or gateway move so live routing is never dropped if AdGuard fails.
 	if nextEnabled {
 		if err := n.ensureAdguardEnabled(ctx, targetDom, targetGW.IP, agIdx); err != nil {
 			return jsonAnswer(502, map[string]string{"error": err.Error()})
 		}
-	} else {
-		if err := n.ensureAdguardAbsent(ctx, targetDom, targetGW.IP, agIdx); err != nil {
-			return jsonAnswer(502, map[string]string{"error": err.Error()})
-		}
+	} else if err := n.ensureAdguardAbsent(ctx, targetDom, targetGW.IP, agIdx); err != nil {
+		return jsonAnswer(502, map[string]string{"error": err.Error()})
 	}
 	delete(byKey, oldKey)
-	byKey[newKey] = storedRedirect{
-		Domain:    targetDom,
-		GatewayIP: targetGW.IP,
-		Group:     nextGroup,
-		Enabled:   nextEnabled,
-		UpdatedAt: now,
-	}
+	byKey[newKey] = storedRedirect{Domain: targetDom, GatewayIP: targetGW.IP, Group: nextGroup, Enabled: nextEnabled, UpdatedAt: now}
 	sf.Redirects = mapValues(byKey)
 	if newKey != oldKey {
 		if err := n.ensureAdguardAbsent(ctx, dom, oldGW.IP, agIdx); err != nil {
@@ -1495,16 +1150,14 @@ func (n *Network) updateRedirect(ctx context.Context, body []byte) (plugin.APIRe
 			return jsonAnswer(502, map[string]string{"error": "New redirect added, but removing the old AdGuard entry failed. Use Sync now to complete cleanup."})
 		}
 	}
-
-	// 3. Persist desired state and finalize allowlist maps.
 	if err := n.saveStoredState(sf); err != nil {
 		return jsonAnswer(500, map[string]string{"error": "Could not save redirect state: " + err.Error()})
 	}
-	if err := n.syncGatewayMapHandle(targetHandle, sf.Redirects); err != nil {
+	if err := n.syncGatewayMap(targetGW, sf.Redirects); err != nil {
 		return jsonAnswer(502, map[string]string{"error": "AdGuard updated, but writing the SNI proxy allowlist failed. Use Sync now to retry."})
 	}
 	if targetGW.IP != oldGW.IP {
-		if err := n.syncGatewayMapHandle(oldHandle, sf.Redirects); err != nil {
+		if err := n.syncGatewayMap(oldGW, sf.Redirects); err != nil {
 			return jsonAnswer(502, map[string]string{"error": "AdGuard updated, but writing the previous gateway allowlist failed. Use Sync now to retry."})
 		}
 	}
@@ -1512,10 +1165,13 @@ func (n *Network) updateRedirect(ctx context.Context, body []byte) (plugin.APIRe
 }
 
 func (n *Network) deleteRedirect(ctx context.Context, body []byte) (plugin.APIResponse, error) {
-	if n.extraText("adguard_url") == "" || len(n.redirectGateways) == 0 {
+	if !n.redirectsConfigured() {
 		return jsonAnswer(409, map[string]string{"error": "Configure AdGuard Home and a redirect gateway in Admin → Plugins → Network first"})
 	}
-	var req deleteRedirectRequest
+	var req struct {
+		Domain    string `json:"domain"`
+		GatewayIP string `json:"gatewayIp"`
+	}
 	if err := decodeStrictJSON(body, &req); err != nil {
 		return jsonAnswer(400, map[string]string{"error": err.Error()})
 	}
@@ -1532,43 +1188,28 @@ func (n *Network) deleteRedirect(ctx context.Context, body []byte) (plugin.APIRe
 	defer n.redirectMu.Unlock()
 	defer n.clearRedirectCache()
 
-	gwHandle, err := n.openValidatedGatewayMap(gw, true)
-	if err != nil {
+	if err := n.validateGatewayMap(gw); err != nil {
 		return jsonAnswer(409, map[string]string{"error": err.Error()})
 	}
-	defer gwHandle.Close()
-
-	sf, _, err := n.loadStoredState()
+	sf, byKey, agIdx, code, err := n.loadAndMergeRedirects(ctx)
 	if err != nil {
-		return jsonAnswer(500, map[string]string{"error": "Could not read saved redirects"})
-	}
-	merged, agIdx, err := n.mergeExistingFromAdguard(ctx, sf)
-	if err != nil {
-		return jsonAnswer(502, map[string]string{"error": err.Error()})
+		return jsonAnswer(code, map[string]string{"error": err.Error()})
 	}
 	key := dom + "|" + gw.IP
-	found := false
-	next := make([]storedRedirect, 0, len(merged))
-	for _, s := range merged {
-		if s.Domain+"|"+s.GatewayIP == key {
-			found = true
-			continue
-		}
-		next = append(next, s)
-	}
+	_, found := byKey[key]
 	_, _, _, matching := agIdx.classify(dom, gw.IP)
 	if !found && len(matching) == 0 {
 		return jsonAnswer(404, map[string]string{"error": "Redirect not found"})
 	}
-
 	if err := n.ensureAdguardAbsent(ctx, dom, gw.IP, agIdx); err != nil {
 		return jsonAnswer(502, map[string]string{"error": err.Error()})
 	}
-	sf.Redirects = next
+	delete(byKey, key)
+	sf.Redirects = mapValues(byKey)
 	if err := n.saveStoredState(sf); err != nil {
 		return jsonAnswer(500, map[string]string{"error": "Could not save redirect state: " + err.Error()})
 	}
-	if err := n.syncGatewayMapHandle(gwHandle, next); err != nil {
+	if err := n.syncGatewayMap(gw, sf.Redirects); err != nil {
 		return jsonAnswer(502, map[string]string{"error": "AdGuard updated, but writing the SNI proxy allowlist failed. Use Sync now to retry."})
 	}
 	return jsonAnswer(200, n.redirectsLocked(ctx))
@@ -1578,7 +1219,7 @@ func (n *Network) syncRedirects(ctx context.Context, body []byte) (plugin.APIRes
 	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("{}")) {
 		return jsonAnswer(400, map[string]string{"error": "expected an empty JSON object"})
 	}
-	if n.extraText("adguard_url") == "" || len(n.redirectGateways) == 0 {
+	if !n.redirectsConfigured() {
 		return jsonAnswer(409, map[string]string{"error": "Configure AdGuard Home and a redirect gateway in Admin → Plugins → Network first"})
 	}
 
@@ -1586,33 +1227,20 @@ func (n *Network) syncRedirects(ctx context.Context, body []byte) (plugin.APIRes
 	defer n.redirectMu.Unlock()
 	defer n.clearRedirectCache()
 
-	handles := make(map[string]*gatewayMapHandle, len(n.redirectGateways))
-	defer func() {
-		for _, h := range handles {
-			h.Close()
-		}
-	}()
 	gwSet := make(map[string]bool, len(n.redirectGateways))
 	for _, gw := range n.redirectGateways {
-		h, err := n.openValidatedGatewayMap(gw, true)
-		if err != nil {
+		if err := n.validateGatewayMap(gw); err != nil {
 			return jsonAnswer(409, map[string]string{"error": err.Error()})
 		}
-		handles[gw.IP] = h
 		gwSet[gw.IP] = true
 	}
-
-	sf, _, err := n.loadStoredState()
+	sf, byKey, agIdx, code, err := n.loadAndMergeRedirects(ctx)
 	if err != nil {
-		return jsonAnswer(500, map[string]string{"error": "Could not read saved redirects"})
+		return jsonAnswer(code, map[string]string{"error": err.Error()})
 	}
-	merged, agIdx, err := n.mergeExistingFromAdguard(ctx, sf)
-	if err != nil {
-		return jsonAnswer(502, map[string]string{"error": err.Error()})
-	}
+	merged := mapValues(byKey)
 
-	// 1. Stage allowlists before publishing DNS rewrites (keeping currently-live
-	// paused entries until AdGuard deletes them).
+	// 1. Stage allowlists before publishing DNS (keeping live paused entries until deleted).
 	staged := make([]storedRedirect, 0, len(merged))
 	for _, s := range merged {
 		if !gwSet[s.GatewayIP] {
@@ -1625,35 +1253,31 @@ func (n *Network) syncRedirects(ctx context.Context, body []byte) (plugin.APIRes
 		}
 	}
 	for _, gw := range n.redirectGateways {
-		if err := n.syncGatewayMapHandle(handles[gw.IP], staged); err != nil {
+		if err := n.syncGatewayMap(gw, staged); err != nil {
 			return jsonAnswer(502, map[string]string{"error": "Could not stage SNI proxy allowlist for " + gw.Name + ": " + err.Error()})
 		}
 	}
 
-	// 2. Reconcile every stored redirect on currently configured gateways against AdGuard.
-	for i := range merged {
-		s := &merged[i]
+	// 2. Reconcile configured gateways against AdGuard.
+	for _, s := range merged {
 		if !gwSet[s.GatewayIP] {
 			continue
 		}
 		if s.Enabled {
-			_, _, conflict, _ := agIdx.classify(s.Domain, s.GatewayIP)
-			if conflict {
+			if _, _, conflict, _ := agIdx.classify(s.Domain, s.GatewayIP); conflict {
 				continue
 			}
 			if err := n.ensureAdguardEnabled(ctx, s.Domain, s.GatewayIP, agIdx); err != nil {
 				return jsonAnswer(502, map[string]string{"error": err.Error()})
 			}
-		} else {
-			if err := n.ensureAdguardAbsent(ctx, s.Domain, s.GatewayIP, agIdx); err != nil {
-				return jsonAnswer(502, map[string]string{"error": err.Error()})
-			}
+		} else if err := n.ensureAdguardAbsent(ctx, s.Domain, s.GatewayIP, agIdx); err != nil {
+			return jsonAnswer(502, map[string]string{"error": err.Error()})
 		}
 	}
 
-	// 3. Finalize all gateway allowlists and persist state.
+	// 3. Finalize allowlists and save state.
 	for _, gw := range n.redirectGateways {
-		if err := n.syncGatewayMapHandle(handles[gw.IP], merged); err != nil {
+		if err := n.syncGatewayMap(gw, merged); err != nil {
 			return jsonAnswer(502, map[string]string{"error": "Could not write SNI proxy allowlist for " + gw.Name + ": " + err.Error()})
 		}
 	}
