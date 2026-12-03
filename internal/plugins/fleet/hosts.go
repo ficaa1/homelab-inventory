@@ -78,6 +78,8 @@ func (h hostSummary) status(env hostEnvelope) plugin.Badge {
 		return badge("Not reporting", "warn")
 	case d.Tone == "crit":
 		return d
+	case h.Skipped != nil:
+		return badge("Sync skipped", "warn")
 	case h.Counts.attention() > 0 || d.Tone == "warn":
 		return badge("Attention", "warn")
 	case h.pending(env.Head):
@@ -85,6 +87,25 @@ func (h hostSummary) status(env hostEnvelope) plugin.Badge {
 	default:
 		return badge("OK", "ok")
 	}
+}
+
+// skipReason turns the host's reason for leaving its checkout alone into a
+// sentence that says what to fix.
+func (p *Fleet) skipReason(h hostSummary) string {
+	if h.Skipped == nil {
+		return ""
+	}
+	switch *h.Skipped {
+	case "dirty checkout":
+		return "Uncommitted changes in the fleet checkout"
+	case "checkout is not on main":
+		return "Fleet checkout is not on main"
+	case "checkout diverged from origin/main":
+		return "Fleet checkout has diverged from origin/main"
+	case "checkout differs from origin/main":
+		return "Fleet checkout has unpushed commits"
+	}
+	return "Sync skipped: " + p.word(*h.Skipped)
 }
 
 func (p *Fleet) hostList(data hostsResponse) plugin.Block {
@@ -127,8 +148,11 @@ func (p *Fleet) hostList(data hostsResponse) plugin.Block {
 		} else {
 			item.Meta = join(item.Meta, "Counts not reported")
 		}
+		if r := p.skipReason(h); r != "" {
+			item.Meta = join(item.Meta, r)
+		}
 		switch status.Text {
-		case "Stale", "Not reporting", "OK":
+		case "Stale", "Not reporting", "OK", "Sync skipped":
 			item.Badges = append(item.Badges, status)
 		case "Waiting for first report":
 			item.Subtitle = status.Text
@@ -368,6 +392,9 @@ func (p *Fleet) hostDetail(data hostResponse) ([]plugin.Block, error) {
 		synced.Hint = "Up to date"
 		if h.pending(data.Head) {
 			synced.Hint, synced.Tone = "Pending sync", "info"
+		}
+		if r := p.skipReason(h); r != "" {
+			synced.Hint, synced.Tone = r, "warn"
 		}
 		if synced.Value != commit {
 			synced.Hint = join(synced.Hint, commit)

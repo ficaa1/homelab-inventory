@@ -34,6 +34,7 @@ type hostSummary struct {
 	Version      *string    `json:"fleet_version"`
 	Seen         *time.Time `json:"last_seen_at"`
 	Commit       *string    `json:"synced_commit"`
+	Skipped      *string    `json:"sync_skipped"`
 	Counts       *hostCounts
 	Disk         *disk
 	Cost         []contextCost `json:"context_cost"`
