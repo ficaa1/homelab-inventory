@@ -9,8 +9,9 @@ Send credentials as `Authorization: Bearer <token>`; never in URLs.
 `AGENT_TOKEN` authorizes only inventory posts and release manifest/artifact GETs.
 The updater does not need `/agent/status`; that route requires `API_TOKEN`.
 If `AGENT_TOKEN` is unset, agents use `API_TOKEN` and hold an admin credential;
-the API logs a warning. `OPERATOR_TOKEN` authorizes only release offers and
-restart/allowlisted execution; unset disables those routes. Neither API nor agent tokens
+the API logs a warning. `OPERATOR_TOKEN` authorizes only release offers,
+restart/allowlisted execution, and operator-gated plugin actions or API mutations
+(such as network VPN redirect DNS/allowlist writes); unset disables those routes. Neither API nor agent tokens
 can authorize operator routes. Wrong/missing operator credentials return 403;
 other authentication failures return 401. GET routes also accept HEAD, including
 the agent download routes. JSON errors use `{"error":"..."}`. Only a successful first claim returns the API/agent tokens; code redemption
@@ -18,8 +19,8 @@ returns only the agent token. Both responses use Cache-Control: no-store.
 
 `-allow-unauthenticated` is for loopback development only; startup refuses any
 non-loopback listen address with that flag. Browser sessions can authorize the
-same dashboard/admin routes as the API token, plus agent offers and restart
-execution like the operator token (with the CSRF header). They cannot post
+same dashboard/admin routes as the API token, plus agent offers, restart
+execution, and operator-gated plugin mutations like the operator token (with the CSRF header). They cannot post
 reports or use agent routes. A supplied Authorization header decides authority,
 even when the browser also carries a session cookie.
 
@@ -284,7 +285,9 @@ returning the list; `plugin_view` takes `plugin`, `view` and optional string-val
 ### Service JSON routes
 
 Plugin JSON routes use `/plugins/{id}/api/{path}` with normal API authentication
-(or a browser session, with CSRF for writes). They share the plugin lifecycle lock.
+(or a browser session, with CSRF for writes). Routes that mutate external
+infrastructure opt into operator authorization (`OPERATOR_TOKEN` or a signed-in
+browser session with CSRF; `API_TOKEN` alone returns 403). They share the plugin lifecycle lock.
 Disabled or unknown plugins return 404; unavailable configured services return an
 error rather than invented zero totals. These additional read routes return data
 objects, separate from declarative views:

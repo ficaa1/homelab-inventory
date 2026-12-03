@@ -645,8 +645,9 @@
         HI.toast("Redirects synced, but AdGuard could not be verified", { kind: "error" });
       } else if (ans.adguardRewritesDisabled) {
         HI.toast("Redirects saved, but AdGuard DNS rewrites are disabled", { kind: "info" });
-      } else if (ans.driftCount > 0) {
-        HI.toast("Sync finished with " + ans.driftCount + " item(s) still needing attention", { kind: "error" });
+      } else if (ans.driftCount > 0 || ans.pendingOpsCount > 0) {
+        var attn = (ans.driftCount || 0) + (ans.driftCount ? 0 : (ans.pendingOpsCount || 0));
+        HI.toast("Sync finished with " + attn + " item(s) still needing attention", { kind: "error" });
       } else if (ans.pendingCount > 0) {
         HI.toast("Redirects saved; waiting for gateway allowlist reload", { kind: "info" });
       } else {
@@ -673,13 +674,14 @@
       if (r.pendingCount > 0) chips.push(chip(r.pendingCount + " pending", "warn", "Allowlist written; awaiting gateway reload"));
       if (r.pausedCount > 0) chips.push(chip(r.pausedCount + " paused", "", "Paused redirects"));
       if (r.driftCount > 0) chips.push(chip(r.driftCount + " attention", "warn", "Out of sync, conflict, or disabled rewrites"));
+      else if (r.pendingOpsCount > 0) chips.push(chip(r.pendingOpsCount + " pending sync", "warn", "Unfinished redirect change(s); click Sync now"));
       if (r.adguardStatus === "unavailable") chips.push(chip("AdGuard unavailable", "crit", r.message || "AdGuard Home unreachable"));
     } else {
       chips.push(chip("Not configured", "", "Configure in Admin → Plugins → Network"));
     }
 
     var headActions = [];
-    if (r.configured && r.driftCount > 0) {
+    if (r.configured && (r.driftCount > 0 || r.pendingOpsCount > 0)) {
       var syncBtn = h("button", { class: "btn", type: "button", "data-hn-focus": "redir-sync", "data-hn-fallback": "redir-add", disabled: !!s.redirSyncing, text: s.redirSyncing ? "Syncing…" : "Sync now" });
       syncBtn.addEventListener("click", function () { syncRedirectsNow(syncBtn); });
       headActions.push(syncBtn);

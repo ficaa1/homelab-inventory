@@ -45,15 +45,43 @@ type storedRedirect struct {
 	UpdatedAt   time.Time `json:"updatedAt"`
 }
 
+type pendingRedirectKey struct {
+	Domain    string `json:"domain"`
+	GatewayIP string `json:"gatewayIp"`
+}
+
 type pendingRedirectOp struct {
-	Kind         string    `json:"kind"` // "add", "update", "delete"
-	OldDomain    string    `json:"oldDomain,omitempty"`
-	OldGatewayIP string    `json:"oldGatewayIp,omitempty"`
-	NewDomain    string    `json:"newDomain,omitempty"`
-	NewGatewayIP string    `json:"newGatewayIp,omitempty"`
-	Group        string    `json:"group,omitempty"`
-	Enabled      bool      `json:"enabled"`
-	CreatedAt    time.Time `json:"createdAt"`
+	Kind         string               `json:"kind"` // "add", "update", "delete"
+	OldDomain    string               `json:"oldDomain,omitempty"`
+	OldGatewayIP string               `json:"oldGatewayIp,omitempty"`
+	ExtraOld     []pendingRedirectKey `json:"extraOld,omitempty"`
+	NewDomain    string               `json:"newDomain,omitempty"`
+	NewGatewayIP string               `json:"newGatewayIp,omitempty"`
+	Group        string               `json:"group,omitempty"`
+	Enabled      bool                 `json:"enabled"`
+	CreatedAt    time.Time            `json:"createdAt"`
+}
+
+func (op pendingRedirectOp) oldKeys() []pendingRedirectKey {
+	newKey := op.NewDomain + "|" + op.NewGatewayIP
+	seen := map[string]bool{}
+	out := make([]pendingRedirectKey, 0, 1+len(op.ExtraOld))
+	add := func(dom, ip string) {
+		if dom == "" || ip == "" {
+			return
+		}
+		k := dom + "|" + ip
+		if k == newKey || seen[k] {
+			return
+		}
+		seen[k] = true
+		out = append(out, pendingRedirectKey{Domain: dom, GatewayIP: ip})
+	}
+	add(op.OldDomain, op.OldGatewayIP)
+	for _, ex := range op.ExtraOld {
+		add(ex.Domain, ex.GatewayIP)
+	}
+	return out
 }
 
 type storedRedirectFile struct {
@@ -127,6 +155,7 @@ type redirectsAnswer struct {
 	PendingCount            int                   `json:"pendingCount"`
 	PausedCount             int                   `json:"pausedCount"`
 	DriftCount              int                   `json:"driftCount"`
+	PendingOpsCount         int                   `json:"pendingOpsCount,omitempty"`
 }
 
 func slugGatewayID(name string) string {
@@ -489,6 +518,19 @@ func (n *Network) loadStoredState() (storedRedirectFile, int, error) {
 			} else {
 				valid = false
 			}
+		}
+		if len(op.ExtraOld) > 0 {
+			cleanExtra := make([]pendingRedirectKey, 0, len(op.ExtraOld))
+			for _, ex := range op.ExtraOld {
+				d, derr := validateRedirectDomain(ex.Domain)
+				ip := net.ParseIP(strings.TrimSpace(ex.GatewayIP))
+				if derr != nil || ip == nil || ip.To4() == nil {
+					valid = false
+					break
+				}
+				cleanExtra = append(cleanExtra, pendingRedirectKey{Domain: d, GatewayIP: ip.To4().String()})
+			}
+			op.ExtraOld = cleanExtra
 		}
 		if valid {
 			cleanOps = append(cleanOps, op)
@@ -860,21 +902,17 @@ func (n *Network) redirectsAnswer(ctx context.Context) redirectsAnswer {
 func pendingSupersededKeys(ops []pendingRedirectOp) map[string]bool {
 	superseded := map[string]bool{}
 	for _, op := range ops {
-		if op.OldDomain != "" && op.OldGatewayIP != "" {
-			oldKey := op.OldDomain + "|" + op.OldGatewayIP
-			newKey := op.NewDomain + "|" + op.NewGatewayIP
-			if oldKey != newKey {
-				superseded[oldKey] = true
-			}
+		for _, k := range op.oldKeys() {
+			superseded[k.Domain+"|"+k.GatewayIP] = true
 		}
 	}
 	return superseded
 }
 
-// prunePendingOpsForTarget removes or trims prior journal entries whose
+// prunePendingOpsForKey removes or trims prior journal entries whose
 // destination matches key so a subsequent delete or edit never gets undone by
-// an earlier pending op during Sync. If a trimmed op still has a different old
-// source awaiting cleanup, it is kept as a delete-only op. When clearOld is
+// an earlier pending op during Sync. If a trimmed op still has different old
+// sources awaiting cleanup, they are kept as delete-only ops. When clearOld is
 // true (e.g. re-adding or enabling key), any stale delete/old-source cleanup
 // for key is also removed so Sync never deletes the freshly added redirect.
 func prunePendingOpsForKey(ops []pendingRedirectOp, key string, clearOld bool) []pendingRedirectOp {
@@ -885,20 +923,34 @@ func prunePendingOpsForKey(ops []pendingRedirectOp, key string, clearOld bool) [
 	for _, op := range ops {
 		oldKey := op.OldDomain + "|" + op.OldGatewayIP
 		newKey := op.NewDomain + "|" + op.NewGatewayIP
-		if clearOld && op.OldDomain != "" && op.OldGatewayIP != "" && oldKey == key {
-			if op.NewDomain == "" || newKey == key {
+		if clearOld {
+			if op.OldDomain != "" && op.OldGatewayIP != "" && oldKey == key {
+				op.OldDomain = ""
+				op.OldGatewayIP = ""
+				oldKey = "|"
+			}
+			if len(op.ExtraOld) > 0 {
+				kept := make([]pendingRedirectKey, 0, len(op.ExtraOld))
+				for _, ex := range op.ExtraOld {
+					if ex.Domain+"|"+ex.GatewayIP != key {
+						kept = append(kept, ex)
+					}
+				}
+				op.ExtraOld = kept
+			}
+			if op.NewDomain == "" && len(op.oldKeys()) == 0 {
 				continue
 			}
-			op.OldDomain = ""
-			op.OldGatewayIP = ""
-			oldKey = "|"
 		}
 		if newKey == key {
-			if op.OldDomain != "" && op.OldGatewayIP != "" && oldKey != key {
+			for _, k := range op.oldKeys() {
+				if k.Domain+"|"+k.GatewayIP == key {
+					continue
+				}
 				out = append(out, pendingRedirectOp{
 					Kind:         "delete",
-					OldDomain:    op.OldDomain,
-					OldGatewayIP: op.OldGatewayIP,
+					OldDomain:    k.Domain,
+					OldGatewayIP: k.GatewayIP,
 					CreatedAt:    op.CreatedAt,
 				})
 			}
@@ -907,6 +959,42 @@ func prunePendingOpsForKey(ops []pendingRedirectOp, key string, clearOld bool) [
 		out = append(out, op)
 	}
 	return out
+}
+
+// extractPendingOpsForUpdate removes prior journal entries whose destination is
+// oldKey and returns their old sources to be carried on the new update op (so
+// an A->B->C chained edit never deletes A before C is published).
+func extractPendingOpsForUpdate(ops []pendingRedirectOp, oldKey, newKey string, nextEnabled bool) ([]pendingRedirectOp, []pendingRedirectKey) {
+	if len(ops) == 0 {
+		return ops, nil
+	}
+	var carried []pendingRedirectKey
+	seen := map[string]bool{}
+	addCarried := func(k pendingRedirectKey) {
+		ks := k.Domain + "|" + k.GatewayIP
+		if ks == oldKey || ks == newKey || seen[ks] {
+			return
+		}
+		seen[ks] = true
+		carried = append(carried, k)
+	}
+	remaining := make([]pendingRedirectOp, 0, len(ops))
+	for _, op := range ops {
+		if op.NewDomain+"|"+op.NewGatewayIP == oldKey {
+			for _, k := range op.oldKeys() {
+				addCarried(k)
+			}
+			continue
+		}
+		remaining = append(remaining, op)
+	}
+	if nextEnabled && newKey == oldKey {
+		remaining = prunePendingOpsForKey(remaining, oldKey, true)
+	}
+	if newKey != oldKey {
+		remaining = prunePendingOpsForKey(remaining, newKey, nextEnabled)
+	}
+	return remaining, carried
 }
 
 // preserveLivePendingSources returns base plus any pending-op old sources whose
@@ -919,26 +1007,31 @@ func preserveLivePendingSources(base []storedRedirect, ops []pendingRedirectOp, 
 	out := make([]storedRedirect, 0, len(base)+len(ops))
 	out = append(out, base...)
 	for _, op := range ops {
-		if op.OldDomain == "" || op.OldGatewayIP == "" {
-			continue
-		}
-		if en, _, _, _ := agIdx.classify(op.OldDomain, op.OldGatewayIP); en {
-			out = append(out, storedRedirect{Domain: op.OldDomain, GatewayIP: op.OldGatewayIP, Enabled: true})
+		for _, k := range op.oldKeys() {
+			if en, _, _, _ := agIdx.classify(k.Domain, k.GatewayIP); en {
+				out = append(out, storedRedirect{Domain: k.Domain, GatewayIP: k.GatewayIP, Enabled: true})
+			}
 		}
 	}
 	return out
 }
 
-func pendingMoveHasConflict(op pendingRedirectOp, agIdx agIndex) bool {
+// pendingMoveHasConflict reports whether op's destination domain is already
+// claimed by an enabled AdGuard rewrite that Sync will not clean up. A source
+// rewrite on a retired gateway is NOT exempted because Sync will not delete it.
+func pendingMoveHasConflict(op pendingRedirectOp, agIdx agIndex, gwSet map[string]bool) bool {
 	if op.NewDomain == "" || op.NewGatewayIP == "" || !op.Enabled {
 		return false
 	}
+	exempt := map[string]bool{op.NewGatewayIP: true}
+	for _, k := range op.oldKeys() {
+		if k.Domain == op.NewDomain && gwSet[k.GatewayIP] {
+			exempt[k.GatewayIP] = true
+		}
+	}
 	for _, rw := range agIdx.byDomain[op.NewDomain] {
 		ans := strings.TrimSpace(rw.Answer)
-		if !rw.isEnabled() || ans == op.NewGatewayIP {
-			continue
-		}
-		if op.NewDomain == op.OldDomain && ans == op.OldGatewayIP {
+		if !rw.isEnabled() || exempt[ans] {
 			continue
 		}
 		return true
@@ -1051,6 +1144,7 @@ func (n *Network) redirectsLocked(ctx context.Context) redirectsAnswer {
 	}
 
 	if len(sf.PendingOps) > 0 {
+		out.PendingOpsCount = len(sf.PendingOps)
 		out.Diagnostics = append(out.Diagnostics, fmt.Sprintf("%d redirect change(s) did not finish applying. Use Sync now to complete reconciliation.", len(sf.PendingOps)))
 	}
 
@@ -1489,6 +1583,7 @@ func (n *Network) addRedirects(ctx context.Context, body []byte) (plugin.APIResp
 	}
 
 	now := n.host.Now().UTC()
+	origOps := append([]pendingRedirectOp(nil), sf.PendingOps...)
 	planned := map[string]storedRedirect{}
 	for k, v := range byKey {
 		planned[k] = v
@@ -1507,6 +1602,7 @@ func (n *Network) addRedirects(ctx context.Context, body []byte) (plugin.APIResp
 	}
 	if err := n.syncGatewayMapHandle(gwHandle, preserveLivePendingSources(sf.Redirects, sf.PendingOps, agIdx)); err != nil {
 		sf.Redirects = mapValues(byKey)
+		sf.PendingOps = origOps
 		_ = n.saveStoredState(sf)
 		return jsonAnswer(502, map[string]string{"error": "Could not stage the SNI proxy allowlist: " + err.Error()})
 	}
@@ -1514,8 +1610,8 @@ func (n *Network) addRedirects(ctx context.Context, body []byte) (plugin.APIResp
 	for i, d := range domains {
 		key := d + "|" + gw.IP
 		if err := n.ensureAdguardEnabled(ctx, d, gw.IP, agIdx); err != nil {
-			// Keep domains[0..i] (0..i-1 confirmed, i attempted and possibly accepted before timeout)
-			// and drop strictly unattempted domains[i+1:] from planned state and allowlist.
+			// Keep domains[0..i] (0..i-1 confirmed, i attempted and possibly accepted before timeout),
+			// drop strictly unattempted domains[i+1:], and preserve prior pending ops for unattempted domains.
 			for _, unattempted := range domains[i+1:] {
 				uKey := unattempted + "|" + gw.IP
 				if orig, existed := byKey[uKey]; existed {
@@ -1523,6 +1619,10 @@ func (n *Network) addRedirects(ctx context.Context, body []byte) (plugin.APIResp
 				} else {
 					delete(planned, uKey)
 				}
+			}
+			sf.PendingOps = append([]pendingRedirectOp(nil), origOps...)
+			for _, attempted := range domains[:i+1] {
+				sf.PendingOps = prunePendingOpsForKey(sf.PendingOps, attempted+"|"+gw.IP, true)
 			}
 			sf.Redirects = mapValues(planned)
 			_ = n.saveStoredState(sf)
@@ -1664,19 +1764,40 @@ func (n *Network) updateRedirect(ctx context.Context, body []byte) (plugin.APIRe
 	}
 
 	// 2. Persist the pending operation before mutating AdGuard so Sync can finish cleanup cleanly after any failure.
+	// Carry any prior pending source(s) from an interrupted move onto ExtraOld so a chained A->B->C edit
+	// never deletes A before C is published.
+	prunedOps, carriedOld := extractPendingOpsForUpdate(sf.PendingOps, oldKey, newKey, nextEnabled)
+	extraHandles := map[string]*gatewayMapHandle{}
+	defer func() {
+		for _, h := range extraHandles {
+			h.Close()
+		}
+	}()
+	for _, ck := range carriedOld {
+		if ck.GatewayIP == oldGW.IP || ck.GatewayIP == targetGW.IP {
+			continue
+		}
+		if _, opened := extraHandles[ck.GatewayIP]; opened {
+			continue
+		}
+		if egw, ok := n.gatewayByIP(ck.GatewayIP); ok && egw.Allowlist {
+			eh, herr := n.openValidatedGatewayMap(egw, true)
+			if herr != nil {
+				return jsonAnswer(409, map[string]string{"error": herr.Error()})
+			}
+			extraHandles[egw.IP] = eh
+		}
+	}
 	op := pendingRedirectOp{
 		Kind:         "update",
 		OldDomain:    dom,
 		OldGatewayIP: oldGW.IP,
+		ExtraOld:     carriedOld,
 		NewDomain:    targetDom,
 		NewGatewayIP: targetGW.IP,
 		Group:        nextGroup,
 		Enabled:      nextEnabled,
 		CreatedAt:    now,
-	}
-	sf.PendingOps = prunePendingOpsForKey(sf.PendingOps, oldKey, nextEnabled && newKey == oldKey)
-	if newKey != oldKey {
-		sf.PendingOps = prunePendingOpsForKey(sf.PendingOps, newKey, nextEnabled)
 	}
 	delete(byKey, oldKey)
 	byKey[newKey] = storedRedirect{
@@ -1688,6 +1809,7 @@ func (n *Network) updateRedirect(ctx context.Context, body []byte) (plugin.APIRe
 		UpdatedAt:   now,
 	}
 	sf.Redirects = mapValues(byKey)
+	sf.PendingOps = prunedOps
 	opIdx := len(sf.PendingOps)
 	sf.PendingOps = append(sf.PendingOps, op)
 	if err := n.saveStoredState(sf); err != nil {
@@ -1700,9 +1822,14 @@ func (n *Network) updateRedirect(ctx context.Context, body []byte) (plugin.APIRe
 			return jsonAnswer(502, map[string]string{"error": err.Error()})
 		}
 	}
-	if newKey != oldKey {
-		if err := n.ensureAdguardAbsent(ctx, dom, oldGW.IP, agIdx); err != nil {
-			return jsonAnswer(502, map[string]string{"error": "New redirect added, but removing the old AdGuard entry failed. Use Sync now to complete cleanup."})
+	if newKey != oldKey || len(op.ExtraOld) > 0 {
+		for _, okKey := range op.oldKeys() {
+			if _, ok := n.gatewayByIP(okKey.GatewayIP); !ok {
+				continue
+			}
+			if err := n.ensureAdguardAbsent(ctx, okKey.Domain, okKey.GatewayIP, agIdx); err != nil {
+				return jsonAnswer(502, map[string]string{"error": "New redirect added, but removing the old AdGuard entry failed. Use Sync now to complete cleanup."})
+			}
 		}
 	} else if !nextEnabled {
 		if err := n.ensureAdguardAbsent(ctx, targetDom, targetGW.IP, agIdx); err != nil {
@@ -1720,6 +1847,11 @@ func (n *Network) updateRedirect(ctx context.Context, body []byte) (plugin.APIRe
 	if targetGW.IP != oldGW.IP {
 		if err := n.syncGatewayMapHandle(oldHandle, finalMapRules); err != nil {
 			return jsonAnswer(502, map[string]string{"error": "AdGuard updated, but writing the previous gateway allowlist failed. Use Sync now to retry."})
+		}
+	}
+	for _, eh := range extraHandles {
+		if err := n.syncGatewayMapHandle(eh, finalMapRules); err != nil {
+			return jsonAnswer(502, map[string]string{"error": "AdGuard updated, but writing a previous gateway allowlist failed. Use Sync now to retry."})
 		}
 	}
 
@@ -1864,7 +1996,7 @@ func (n *Network) syncRedirects(ctx context.Context, body []byte) (plugin.APIRes
 		}
 	}
 	for _, op := range sf.PendingOps {
-		if op.NewDomain != "" && op.NewGatewayIP != "" && op.Enabled && gwSet[op.NewGatewayIP] && !pendingMoveHasConflict(op, agIdx) {
+		if op.NewDomain != "" && op.NewGatewayIP != "" && op.Enabled && gwSet[op.NewGatewayIP] && !pendingMoveHasConflict(op, agIdx, gwSet) {
 			staged = append(staged, storedRedirect{Domain: op.NewDomain, GatewayIP: op.NewGatewayIP, Enabled: true})
 		}
 	}
@@ -1875,38 +2007,45 @@ func (n *Network) syncRedirects(ctx context.Context, body []byte) (plugin.APIRes
 		}
 	}
 
-	// 2. Reconcile any pending operations in order, checking destination
-	// conflicts BEFORE writing DNS and preserving all uncompleted journal
-	// entries if an operation fails or is deferred by a conflict.
+	// 2. Reconcile any pending operations in order, checking retired gateways
+	// and destination conflicts BEFORE writing DNS, and preserving all
+	// uncompleted journal entries if an operation fails or is deferred.
 	deferredOps := []pendingRedirectOp{}
 	deferredKeys := map[string]bool{}
 	hadPendingOps := len(sf.PendingOps) > 0
 	for i, op := range sf.PendingOps {
-		// Skip moves whose destination was claimed by another rewrite so we
-		// never publish a duplicate or delete the working source.
-		if pendingMoveHasConflict(op, agIdx) {
+		// If a move's destination gateway was retired, do not delete the working
+		// source or discard the journal entry.
+		if op.NewDomain != "" && op.NewGatewayIP != "" && !gwSet[op.NewGatewayIP] {
+			deferredOps = append(deferredOps, op)
+			deferredKeys[op.NewDomain+"|"+op.NewGatewayIP] = true
+			continue
+		}
+		// Skip moves whose destination was claimed by another rewrite (including
+		// a retired source gateway that still answers) so we never publish a
+		// duplicate or delete the working source.
+		if pendingMoveHasConflict(op, agIdx, gwSet) {
 			deferredOps = append(deferredOps, op)
 			if op.NewDomain != "" && op.NewGatewayIP != "" {
 				deferredKeys[op.NewDomain+"|"+op.NewGatewayIP] = true
 			}
 			continue
 		}
-		if op.NewDomain != "" && op.NewGatewayIP != "" && op.Enabled && gwSet[op.NewGatewayIP] {
+		if op.NewDomain != "" && op.NewGatewayIP != "" && op.Enabled {
 			if err := n.ensureAdguardEnabled(ctx, op.NewDomain, op.NewGatewayIP, agIdx); err != nil {
 				sf.PendingOps = append(append([]pendingRedirectOp(nil), deferredOps...), sf.PendingOps[i:]...)
 				_ = n.saveStoredState(sf)
 				return jsonAnswer(502, map[string]string{"error": err.Error()})
 			}
 		}
-		if op.OldDomain != "" && op.OldGatewayIP != "" && gwSet[op.OldGatewayIP] {
-			oldKey := op.OldDomain + "|" + op.OldGatewayIP
-			newKey := op.NewDomain + "|" + op.NewGatewayIP
-			if oldKey != newKey {
-				if err := n.ensureAdguardAbsent(ctx, op.OldDomain, op.OldGatewayIP, agIdx); err != nil {
-					sf.PendingOps = append(append([]pendingRedirectOp(nil), deferredOps...), sf.PendingOps[i:]...)
-					_ = n.saveStoredState(sf)
-					return jsonAnswer(502, map[string]string{"error": err.Error()})
-				}
+		for _, okKey := range op.oldKeys() {
+			if !gwSet[okKey.GatewayIP] {
+				continue
+			}
+			if err := n.ensureAdguardAbsent(ctx, okKey.Domain, okKey.GatewayIP, agIdx); err != nil {
+				sf.PendingOps = append(append([]pendingRedirectOp(nil), deferredOps...), sf.PendingOps[i:]...)
+				_ = n.saveStoredState(sf)
+				return jsonAnswer(502, map[string]string{"error": err.Error()})
 			}
 		}
 	}

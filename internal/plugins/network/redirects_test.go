@@ -895,4 +895,242 @@ func TestRedirectsEdgeCasesAndRecovery(t *testing.T) {
 			t.Fatal("openValidatedGatewayMap blocked on FIFO")
 		}
 	})
+
+	// K. Retiring either destination or source gateway during an interrupted move must not break live routing or publish duplicates.
+	t.Run("retired gateway during interrupted move", func(t *testing.T) {
+		// K1: Destination retired before publish -> Sync must keep working source DNS + allowlist and keep journal entry.
+		dir := t.TempDir()
+		ag := &fakeAdGuard{}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10:allowlist, RegionB=192.0.2.11:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["retdest.example"],"gatewayIp":"192.0.2.10"}`)})
+		ag.mu.Lock()
+		ag.failAddDomain = "retdest.example"
+		ag.mu.Unlock()
+		resp, _ := n.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"retdest.example","gatewayIp":"192.0.2.10","newGatewayIp":"192.0.2.11","enabled":true}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on interrupted move, got %d", resp.Status)
+		}
+		ag.mu.Lock()
+		ag.failAddDomain = ""
+		ag.mu.Unlock()
+		// Retire RegionB (destination).
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if resp.Status != 200 {
+			t.Fatalf("sync with retired dest failed: %d %s", resp.Status, resp.Body)
+		}
+		sourceAlive := false
+		for _, rw := range ag.rewrites {
+			if rw.Domain == "retdest.example" && rw.Answer == "192.0.2.10" && rw.isEnabled() {
+				sourceAlive = true
+			}
+		}
+		if !sourceAlive {
+			t.Fatalf("sync deleted working source when destination was retired: %+v", ag.rewrites)
+		}
+		b, _ := os.ReadFile(gwMapPath(dir, "regiona"))
+		if !strings.Contains(string(b), "retdest.example 1;") {
+			t.Fatalf("sync removed working source from allowlist when destination was retired: %q", string(b))
+		}
+		sf, _, _ := n.loadStoredState()
+		if len(sf.PendingOps) != 1 {
+			t.Fatalf("expected pending op preserved when destination retired, got %+v", sf.PendingOps)
+		}
+
+		// K2: Source retired while still answering -> Sync must NOT publish a conflicting second answer.
+		dir2 := t.TempDir()
+		ag2 := &fakeAdGuard{}
+		srv2 := httptest.NewServer(ag2)
+		defer srv2.Close()
+		n2 := New(redirectTestHost{client: srv2.Client(), dir: dir2}).(*Network)
+		if err := n2.Configure(plugin.Config{
+			"adguard_url":           srv2.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10:allowlist, RegionB=192.0.2.11:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = n2.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["retsrc.example"],"gatewayIp":"192.0.2.10"}`)})
+		ag2.mu.Lock()
+		ag2.failAddDomain = "retsrc.example"
+		ag2.mu.Unlock()
+		resp, _ = n2.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"retsrc.example","gatewayIp":"192.0.2.10","newGatewayIp":"192.0.2.11","enabled":true}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on interrupted move, got %d", resp.Status)
+		}
+		ag2.mu.Lock()
+		ag2.failAddDomain = ""
+		ag2.mu.Unlock()
+		// Retire RegionA (source) while 192.0.2.10 still answers in AdGuard.
+		if err := n2.Configure(plugin.Config{
+			"adguard_url":           srv2.URL,
+			"vpn_redirect_gateways": "RegionB=192.0.2.11:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, _ = n2.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if resp.Status != 200 {
+			t.Fatalf("sync with retired source failed: %d %s", resp.Status, resp.Body)
+		}
+		for _, rw := range ag2.rewrites {
+			if rw.Domain == "retsrc.example" && rw.Answer == "192.0.2.11" {
+				t.Fatalf("sync published conflicting destination while retired source still answers: %+v", ag2.rewrites)
+			}
+		}
+	})
+
+	// L. Chained edit A -> B -> C after failed A -> B must not delete A before C is published.
+	t.Run("chained edit A->B->C keeps working A until C publishes", func(t *testing.T) {
+		dir := t.TempDir()
+		ag := &fakeAdGuard{}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["a.example"],"gatewayIp":"192.0.2.10"}`)})
+		// A -> B fails before B is published.
+		ag.mu.Lock()
+		ag.failAddDomain = "b.example"
+		ag.mu.Unlock()
+		resp, _ := n.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"a.example","newDomain":"b.example","gatewayIp":"192.0.2.10","enabled":true}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on A->B, got %d", resp.Status)
+		}
+		// Edit pending B -> C, also fails before C is published.
+		ag.mu.Lock()
+		ag.failAddDomain = "c.example"
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"b.example","newDomain":"c.example","gatewayIp":"192.0.2.10","enabled":true}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on B->C, got %d", resp.Status)
+		}
+		// Sync while C still fails: A MUST remain live!
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 when C still fails on sync, got %d", resp.Status)
+		}
+		aAlive := false
+		for _, rw := range ag.rewrites {
+			if rw.Domain == "a.example" && rw.Answer == "192.0.2.10" && rw.isEnabled() {
+				aAlive = true
+			}
+		}
+		if !aAlive {
+			t.Fatalf("sync deleted working rewrite a.example before c.example published: %+v", ag.rewrites)
+		}
+		// Now allow C to succeed: Sync publishes C and cleans up A.
+		ag.mu.Lock()
+		ag.failAddDomain = ""
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if resp.Status != 200 {
+			t.Fatalf("sync once C succeeds failed: %d %s", resp.Status, resp.Body)
+		}
+		hasA, hasC := false, false
+		for _, rw := range ag.rewrites {
+			if rw.Domain == "a.example" {
+				hasA = true
+			}
+			if rw.Domain == "c.example" && rw.Answer == "192.0.2.10" && rw.isEnabled() {
+				hasC = true
+			}
+		}
+		if hasA || !hasC {
+			t.Fatalf("expected c.example live and a.example removed after sync, got %+v", ag.rewrites)
+		}
+	})
+
+	// M. Partial batch add failing on first domain must preserve prior pending delete for unattempted second domain.
+	t.Run("partial batch rollback preserves pending delete for unattempted domain", func(t *testing.T) {
+		dir := t.TempDir()
+		ag := &fakeAdGuard{}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["pendel.example"],"gatewayIp":"192.0.2.10"}`)})
+		ag.mu.Lock()
+		ag.failDelDomain = "pendel.example"
+		ag.mu.Unlock()
+		resp, _ := n.API(ctx, plugin.APIRequest{Method: "DELETE", Path: "redirects", Body: []byte(`{"domain":"pendel.example","gatewayIp":"192.0.2.10"}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on failed delete, got %d", resp.Status)
+		}
+		// Batch add ["failfirst.example", "pendel.example"] fails on first domain -> pendel.example is unattempted,
+		// so its pending delete MUST remain in PendingOps.
+		ag.mu.Lock()
+		ag.failDelDomain = ""
+		ag.failAddDomain = "failfirst.example"
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["failfirst.example","pendel.example"],"gatewayIp":"192.0.2.10"}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on batch add, got %d", resp.Status)
+		}
+		ag.mu.Lock()
+		ag.failAddDomain = ""
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if resp.Status != 200 {
+			t.Fatalf("sync failed: %d %s", resp.Status, resp.Body)
+		}
+		for _, rw := range ag.rewrites {
+			if rw.Domain == "pendel.example" {
+				t.Fatalf("sync re-imported pendel.example after unattempted batch cancelled its delete op: %+v", ag.rewrites)
+			}
+		}
+	})
+
+	// N. DNS-only delete applied before error exposes PendingOpsCount so the UI renders Sync now.
+	t.Run("accepted-then-failed DNS-only delete reports PendingOpsCount", func(t *testing.T) {
+		dir := t.TempDir()
+		ag := &fakeAdGuard{acceptBeforeFail: true}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "DNSOnly=192.0.2.20",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["gone.example"],"gatewayIp":"192.0.2.20"}`)})
+		ag.mu.Lock()
+		ag.failDelDomain = "gone.example"
+		ag.mu.Unlock()
+		resp, _ := n.API(ctx, plugin.APIRequest{Method: "DELETE", Path: "redirects", Body: []byte(`{"domain":"gone.example","gatewayIp":"192.0.2.20"}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on accepted-then-failed delete, got %d", resp.Status)
+		}
+		ag.mu.Lock()
+		ag.failDelDomain = ""
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "GET", Path: "redirects"})
+		var ans redirectsAnswer
+		json.Unmarshal(resp.Body, &ans)
+		if ans.PendingOpsCount != 1 {
+			t.Fatalf("expected PendingOpsCount=1 so UI displays Sync now, got %+v", ans)
+		}
+	})
 }
