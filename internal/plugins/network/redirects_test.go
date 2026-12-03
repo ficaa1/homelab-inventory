@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -699,6 +700,199 @@ func TestRedirectsEdgeCasesAndRecovery(t *testing.T) {
 		loaded, _, err := n.loadStoredState()
 		if err != nil || len(loaded.Redirects) != 1 || loaded.Redirects[0].Domain != "ok.example" {
 			t.Fatalf("existing state should remain readable after oversized save rejection: %v %+v", err, loaded)
+		}
+	})
+
+	// F. Unrelated add on source gateway after a failed move must keep the live pending source in domains.map.
+	t.Run("unrelated add preserves live pending move source in allowlist", func(t *testing.T) {
+		dir := t.TempDir()
+		ag := &fakeAdGuard{}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10:allowlist, RegionB=192.0.2.11:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["live.example"],"gatewayIp":"192.0.2.10"}`)})
+		// Fail move before destination is published (source DNS stays live on 192.0.2.10).
+		ag.mu.Lock()
+		ag.failAddDomain = "live.example"
+		ag.mu.Unlock()
+		resp, _ := n.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"live.example","gatewayIp":"192.0.2.10","newGatewayIp":"192.0.2.11","enabled":true}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on failed move add, got %d", resp.Status)
+		}
+		ag.mu.Lock()
+		ag.failAddDomain = ""
+		ag.mu.Unlock()
+		// Add an unrelated domain on RegionA (192.0.2.10): live.example MUST remain in RegionA's domains.map!
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["other.example"],"gatewayIp":"192.0.2.10"}`)})
+		if resp.Status != 200 {
+			t.Fatalf("unrelated add failed: %d %s", resp.Status, resp.Body)
+		}
+		b, err := os.ReadFile(gwMapPath(dir, "regiona"))
+		if err != nil || !strings.Contains(string(b), "live.example 1;") || !strings.Contains(string(b), "other.example 1;") {
+			t.Fatalf("expected live pending source preserved alongside unrelated add, got %q (%v)", string(b), err)
+		}
+	})
+
+	// G. Re-adding a rule after a failed delete must prune the stale delete op so Sync does not delete the re-added rule.
+	t.Run("re-add prunes stale delete journal entry", func(t *testing.T) {
+		dir := t.TempDir()
+		ag := &fakeAdGuard{}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["readd.example"],"gatewayIp":"192.0.2.10"}`)})
+		ag.mu.Lock()
+		ag.failDelDomain = "readd.example"
+		ag.mu.Unlock()
+		resp, _ := n.API(ctx, plugin.APIRequest{Method: "DELETE", Path: "redirects", Body: []byte(`{"domain":"readd.example","gatewayIp":"192.0.2.10"}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on failed delete, got %d", resp.Status)
+		}
+		ag.mu.Lock()
+		ag.failDelDomain = ""
+		ag.addCallSequence = nil
+		ag.mu.Unlock()
+		// Re-add returns 200 and clears the stale delete op.
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["readd.example"],"gatewayIp":"192.0.2.10"}`)})
+		if resp.Status != 200 {
+			t.Fatalf("re-add failed: %d %s", resp.Status, resp.Body)
+		}
+		ag.mu.Lock()
+		ag.addCallSequence = nil
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if resp.Status != 200 {
+			t.Fatalf("sync failed: %d %s", resp.Status, resp.Body)
+		}
+		for _, call := range ag.addCallSequence {
+			if strings.HasPrefix(call, "del:readd.example") {
+				t.Fatalf("sync deleted freshly re-added redirect via stale delete op: %v", ag.addCallSequence)
+			}
+		}
+	})
+
+	// H. Pending move whose destination was claimed by another rewrite must not publish the conflict or remove the working source.
+	t.Run("pending move respects destination conflicts on Sync", func(t *testing.T) {
+		dir := t.TempDir()
+		en := true
+		ag := &fakeAdGuard{}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10:allowlist, RegionB=192.0.2.11:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["move.example"],"gatewayIp":"192.0.2.10"}`)})
+		ag.mu.Lock()
+		ag.failAddDomain = "dest.example"
+		ag.mu.Unlock()
+		resp, _ := n.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"move.example","newDomain":"dest.example","gatewayIp":"192.0.2.10","newGatewayIp":"192.0.2.11","enabled":true}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on interrupted rename+move, got %d", resp.Status)
+		}
+		// Another AdGuard rewrite claims dest.example -> 192.0.2.99.
+		ag.mu.Lock()
+		ag.failAddDomain = ""
+		ag.rewrites = append(ag.rewrites, adguardRewrite{Domain: "dest.example", Answer: "192.0.2.99", Enabled: &en})
+		ag.mu.Unlock()
+
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if resp.Status != 200 {
+			t.Fatalf("sync failed: %d %s", resp.Status, resp.Body)
+		}
+		hasSource, hasConflictingDest := false, false
+		for _, rw := range ag.rewrites {
+			if rw.Domain == "move.example" && rw.Answer == "192.0.2.10" && rw.isEnabled() {
+				hasSource = true
+			}
+			if rw.Domain == "dest.example" && rw.Answer == "192.0.2.11" {
+				hasConflictingDest = true
+			}
+		}
+		if !hasSource || hasConflictingDest {
+			t.Fatalf("sync should preserve working source and skip conflicting destination, got %+v", ag.rewrites)
+		}
+		b, _ := os.ReadFile(gwMapPath(dir, "regiona"))
+		if !strings.Contains(string(b), "move.example 1;") {
+			t.Fatalf("expected working source preserved in RegionA allowlist, got %q", string(b))
+		}
+	})
+
+	// I. Sync must not recreate DNS rewrites for a retired/removed gateway.
+	t.Run("sync ignores retired gateways", func(t *testing.T) {
+		dir := t.TempDir()
+		ag := &fakeAdGuard{}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10, Retired=192.0.2.99",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["oldgw.example"],"gatewayIp":"192.0.2.99"}`)})
+		// Retire 192.0.2.99 and remove its rewrite in AdGuard.
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ag.mu.Lock()
+		ag.rewrites = nil
+		ag.mu.Unlock()
+		resp, _ := n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if resp.Status != 200 {
+			t.Fatalf("sync failed: %d %s", resp.Status, resp.Body)
+		}
+		if len(ag.rewrites) != 0 {
+			t.Fatalf("sync recreated DNS rewrite for retired gateway: %+v", ag.rewrites)
+		}
+	})
+
+	// J. FIFO in place of domains.map must fail immediately without blocking.
+	t.Run("FIFO at domains.map fails without blocking", func(t *testing.T) {
+		dir := t.TempDir()
+		fifoPath := gwMapPath(dir, "regiona")
+		if err := os.MkdirAll(filepath.Dir(fifoPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Skipf("mkfifo unsupported: %v", err)
+		}
+		n := New(redirectTestHost{client: http.DefaultClient, dir: dir}).(*Network)
+		gw := redirectGateway{ID: "regiona", Name: "RegionA", IP: "192.0.2.10", Allowlist: true}
+		done := make(chan error, 1)
+		go func() {
+			h, err := n.openValidatedGatewayMap(gw, true)
+			if h != nil {
+				h.Close()
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected FIFO at domains.map to be rejected")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("openValidatedGatewayMap blocked on FIFO")
 		}
 	})
 }
