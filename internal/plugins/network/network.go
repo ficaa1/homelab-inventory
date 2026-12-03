@@ -77,7 +77,7 @@ func (*Network) Manifest() plugin.Manifest {
 		{Key: "adguard_url", Label: "AdGuard Home URL", Type: plugin.URL, Placeholder: "http://192.0.2.53", Help: "Base URL of AdGuard Home used to manage DNS rewrites.", Group: "VPN redirects"},
 		{Key: "adguard_user", Label: "AdGuard username", Type: plugin.Text, Group: "VPN redirects"},
 		{Key: "adguard_password", Label: "AdGuard password", Type: plugin.Secret, Group: "VPN redirects"},
-		{Key: "vpn_redirect_gateways", Label: "Redirect gateways", Type: plugin.Text, Placeholder: "RegionA=192.0.2.20:/etc/sniproxy/domains.map", Help: "Comma-separated Name=IP or Name=IP:/path/to/domains.map entries for SNI-proxy VPN gateways.", Group: "VPN redirects"},
+		{Key: "vpn_redirect_gateways", Label: "Redirect gateways", Type: plugin.Text, Placeholder: "RegionA=192.0.2.20:allowlist, RegionB=192.0.2.21", Help: "Comma-separated Name=IP or Name=IP:allowlist entries. Append :allowlist to stage domains.map inside the plugin cache directory for an SNI proxy.", Group: "VPN redirects"},
 	}}
 }
 func (n *Network) Configure(c plugin.Config) error {
