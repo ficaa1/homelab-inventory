@@ -31,6 +31,13 @@ type APITimeouts interface {
 	APITimeout(method, path string) time.Duration
 }
 
+// APIOperatorGuard optionally requires operator credentials or a signed-in
+// browser session with CSRF for named page API mutations that alter external
+// infrastructure.
+type APIOperatorGuard interface {
+	APIRequiresOperator(method, path string) bool
+}
+
 type APIRequest struct {
 	Method string
 	Path   string // no leading slash, already unescaped
@@ -48,6 +55,17 @@ type APIResponse struct {
 }
 
 var apiPath = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*(/[A-Za-z0-9._:-]+)*$`)
+
+// APIRequiresOperator reports whether the given built-in plugin API route
+// requires operator credentials or a signed-in browser session with CSRF.
+func (r *Registry) APIRequiresOperator(id, method, path string) bool {
+	e := r.entries[id]
+	if e == nil || !apiPath.MatchString(path) {
+		return false
+	}
+	guard, ok := e.plugin.(APIOperatorGuard)
+	return ok && guard.APIRequiresOperator(method, path)
+}
 
 // API dispatches one page request. Error messages are redacted like view errors.
 func (r *Registry) API(ctx context.Context, id string, req APIRequest) (APIResponse, error) {

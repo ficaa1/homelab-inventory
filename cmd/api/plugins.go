@@ -49,13 +49,32 @@ func (s *server) pluginRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /plugins/{id}/views/{name}", s.auth(s.handlePluginView))
 	mux.HandleFunc("GET /plugins/{id}/images/{ref}", s.auth(s.handlePluginImage))
 	for _, m := range []string{"GET", "POST", "PUT", "DELETE"} {
-		mux.HandleFunc(m+" /plugins/{id}/api/{path...}", s.auth(s.handlePluginAPI))
+		mux.HandleFunc(m+" /plugins/{id}/api/{path...}", s.handlePluginAPIRoute)
 	}
+}
+
+func (s *server) handlePluginAPIRoute(w http.ResponseWriter, r *http.Request) {
+	if s.plugins != nil && s.plugins.APIRequiresOperator(r.PathValue("id"), r.Method, r.PathValue("path")) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		actor, ok := s.agentSession(r)
+		if !ok {
+			writeError(w, 403, "operator credential required")
+			return
+		}
+		s.handlePluginAPIWithActor(w, r, actor)
+		return
+	}
+	s.auth(s.handlePluginAPI)(w, r)
 }
 
 // handlePluginAPI serves a built-in plugin's own dashboard page. Mutations must
 // be JSON, which a cross-site form cannot send; sessions also pass auth's CSRF check.
 func (s *server) handlePluginAPI(w http.ResponseWriter, r *http.Request) {
+	s.handlePluginAPIWithActor(w, r, requestActor(r))
+}
+
+func (s *server) handlePluginAPIWithActor(w http.ResponseWriter, r *http.Request, actor string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if s.plugins == nil {
@@ -74,7 +93,7 @@ func (s *server) handlePluginAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	out, err := s.plugins.API(r.Context(), r.PathValue("id"), plugin.APIRequest{Method: r.Method, Path: r.PathValue("path"), Query: r.URL.Query(), Body: body, Actor: requestActor(r)})
+	out, err := s.plugins.API(r.Context(), r.PathValue("id"), plugin.APIRequest{Method: r.Method, Path: r.PathValue("path"), Query: r.URL.Query(), Body: body, Actor: actor})
 	if err != nil {
 		s.pluginError(w, err)
 		return

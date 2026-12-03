@@ -10645,14 +10645,23 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
   window.HI = {
     h: h, str: str, esc: esc, ago: ago, fromNow: fromNow, bytes: bytes, dur: dur,
     iconNode: iconNode, pill: pill, stateBox: stateBox, notice: notice, skeleton: skeleton,
-    openDrawer: openDrawer, closeDrawer: closeDrawer, drawerIsOpen: drawerIsOpen,
-    drawerExists: drawerExists, updateDrawer: updateDrawer, fadePlan: fadePlan, toast: toast, go: go,
+    openDrawer: openDrawer, closeDrawer: closeDrawer, confirmDrawer: confirmDrawer, drawerIsOpen: drawerIsOpen,
+    drawerExists: drawerExists, updateDrawer: updateDrawer, fadePlan: fadePlan, toast: toast, dismissToast: dismissToast, go: go,
     prepareListTable: prepareListTable,
     // GET and mutation helpers for the plugin's own API; a 401 opens the gate.
     get: function (id, path, signal) { return api(pagePath(id, path), signal).catch(pageFail); },
     // opts.operator sends the operator credential (prompted once per session)
-    // for routes the plugin gates like operator actions.
-    send: function (id, path, method, body) { return write(pagePath(id, path), method || "POST", body === undefined ? {} : body).catch(pageFail); },
+    // when not signed in via a browser session, for routes gated like operator actions.
+    send: function (id, path, method, body, opts) {
+      var extra;
+      if (opts && opts.operator && !(auth.status && auth.status.signed_in)) {
+        try { extra = operatorHeaders(); } catch (err) { return Promise.reject(err); }
+      }
+      return write(pagePath(id, path), method || "POST", body === undefined ? {} : body, undefined, extra).catch(function (err) {
+        if (extra && err && err.status === 403) sessionStorage.removeItem(OPERATOR_KEY);
+        return pageFail(err);
+      });
+    },
     // A picture from the plugin's API or image route, as a blob URL (an <img>
     // cannot send the token). Callers revoke it when they drop the image.
     image: function (id, path, signal) {

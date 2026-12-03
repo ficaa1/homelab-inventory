@@ -21,8 +21,17 @@ import (
 // the page's sections can load independently without repeating them.
 
 var (
-	_ plugin.APISource = (*Network)(nil)
+	_ plugin.APISource        = (*Network)(nil)
+	_ plugin.APIOperatorGuard = (*Network)(nil)
 )
+
+func (*Network) APIRequiresOperator(method, path string) bool {
+	switch method + " " + path {
+	case "POST redirects", "PUT redirects", "DELETE redirects", "POST redirects/sync":
+		return true
+	}
+	return false
+}
 
 type answer struct {
 	at    time.Time

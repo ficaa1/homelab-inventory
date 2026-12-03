@@ -59,6 +59,62 @@ func TestArchiveActionsRequireSeparateOperatorAndConfirmation(t *testing.T) {
 	}
 }
 
+func TestNetworkRedirectWritesRequireOperator(t *testing.T) {
+	admin := strings.Repeat("a", 32)
+	operator := strings.Repeat("o", 32)
+	s := testServer(t, admin)
+	s.operatorToken = operator
+	registry, err := openPlugins(s.store.Dir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.plugins = registry
+	defer registry.Close()
+	on := true
+	if _, err := registry.Update("network", plugin.Update{Enabled: &on}); err != nil {
+		t.Fatal(err)
+	}
+	handler := s.routes()
+
+	// GET remains readable with the normal API token.
+	r := httptest.NewRequest("GET", "/plugins/network/api/redirects", nil)
+	r.Header.Set("Authorization", "Bearer "+admin)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("GET redirects with API token: got %d want 200 body=%s", w.Code, w.Body.String())
+	}
+
+	// All mutating redirect endpoints must reject API_TOKEN alone with 403.
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{"POST", "/plugins/network/api/redirects", `{"domains":["example.com"],"gatewayIp":"192.0.2.10"}`},
+		{"PUT", "/plugins/network/api/redirects", `{"domain":"example.com","gatewayIp":"192.0.2.10","enabled":false}`},
+		{"DELETE", "/plugins/network/api/redirects", `{"domain":"example.com","gatewayIp":"192.0.2.10"}`},
+		{"POST", "/plugins/network/api/redirects/sync", `{}`},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+admin)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != 403 {
+			t.Fatalf("%s %s with API token: got %d want 403 body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+
+		// Operator token passes authorization (409 here because redirects aren't configured yet).
+		reqOp := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		reqOp.Header.Set("Authorization", "Bearer "+operator)
+		reqOp.Header.Set("Content-Type", "application/json")
+		recOp := httptest.NewRecorder()
+		handler.ServeHTTP(recOp, reqOp)
+		if recOp.Code != 409 {
+			t.Fatalf("%s %s with operator token: got %d want 409 body=%s", tc.method, tc.path, recOp.Code, recOp.Body.String())
+		}
+	}
+}
+
 type secretActionFixture struct{ plugin.Plugin }
 
 func (secretActionFixture) Manifest() plugin.Manifest {
