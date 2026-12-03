@@ -73,6 +73,16 @@ func (n *Network) API(ctx context.Context, req plugin.APIRequest) (plugin.APIRes
 			return jsonAnswer(400, map[string]string{"error": "expected an empty JSON object"})
 		}
 		return n.startSpeed()
+	case "GET redirects":
+		return jsonAnswer(200, n.redirectsAnswer(ctx))
+	case "POST redirects":
+		return n.addRedirects(ctx, req.Body)
+	case "PUT redirects":
+		return n.updateRedirect(ctx, req.Body)
+	case "DELETE redirects":
+		return n.deleteRedirect(ctx, req.Body)
+	case "POST redirects/sync":
+		return n.syncRedirects(ctx, req.Body)
 	}
 	return plugin.APIResponse{}, plugin.ErrNotFound
 }
@@ -128,12 +138,13 @@ type routeCounts struct {
 	CloudflareDNS string `json:"cloudflareDns"`
 }
 type summaryAnswer struct {
-	GeneratedAt time.Time   `json:"generatedAt"`
-	VPN         vpnView     `json:"vpn"`
-	VPNs        []vpnView   `json:"vpns"`
-	Metrics     report      `json:"metrics"`
-	Routes      routeCounts `json:"routes"`
-	Qbit        qbitHealth  `json:"qbit"`
+	GeneratedAt time.Time      `json:"generatedAt"`
+	VPN         vpnView        `json:"vpn"`
+	VPNs        []vpnView      `json:"vpns"`
+	Metrics     report         `json:"metrics"`
+	Routes      routeCounts    `json:"routes"`
+	Qbit        qbitHealth     `json:"qbit"`
+	Redirects   redirectCounts `json:"redirects"`
 }
 
 func (n *Network) summary(ctx context.Context) summaryAnswer {
@@ -162,6 +173,7 @@ func (n *Network) summary(ctx context.Context) summaryAnswer {
 	routes := n.remember(ctx, "routes", func() any { return n.routesAnswer(ctx) }).(routesAnswer)
 	out.Routes = routeCounts{Status: routes.Status, Stale: routes.Stale, Total: len(routes.Routes), DNSTotal: len(routes.DNS), CloudflareDNS: routes.CloudflareDNS}
 	out.Qbit = n.remember(ctx, "qbit", func() any { return n.qbitHealth(ctx) }).(qbitHealth)
+	out.Redirects = n.redirectSummary(ctx)
 	return out
 }
 

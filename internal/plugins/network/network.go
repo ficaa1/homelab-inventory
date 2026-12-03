@@ -41,6 +41,8 @@ type Network struct {
 	// Optional exporter names for the page's WAN, quality and VPN panels.
 	vpnContainer, diagPrefix, wanDevice string
 	answers                             map[string]answer
+	redirectGateways                    []redirectGateway
+	redirectMu                          sync.Mutex
 }
 
 func (n *Network) SetDNSRecordsSource(source func(context.Context) ([]plugin.DNSRecord, error)) {
@@ -72,6 +74,10 @@ func (*Network) Manifest() plugin.Manifest {
 		{Key: "diag_prefix", Label: "Diagnostics metric prefix", Type: plugin.Text, Help: "Prefix of a network-diagnostics exporter: <prefix>_ping_rtt_seconds, _ping_loss_percent, _dns_resolve_seconds and _collection_success. Empty hides ping and DNS quality."},
 		{Key: "wan_device", Label: "Router metric name", Type: plugin.Text, Help: "Router segment of the exporter's WAN gauges: <prefix>_<router>_wan_rate_down_bytes_per_second, _wan_bandwidth_down_bits_per_second, _wan_state and <prefix>_<router>_pon_rx_power_dbm. Empty hides the WAN card."},
 		{Key: "window", Label: "History window", Type: plugin.Select, Default: "6h", Options: []plugin.Option{{Value: "1h", Label: "1 hour"}, {Value: "6h", Label: "6 hours"}, {Value: "24h", Label: "24 hours"}}},
+		{Key: "adguard_url", Label: "AdGuard Home URL", Type: plugin.URL, Placeholder: "http://192.0.2.53", Help: "Base URL of AdGuard Home used to manage DNS rewrites.", Group: "VPN redirects"},
+		{Key: "adguard_user", Label: "AdGuard username", Type: plugin.Text, Group: "VPN redirects"},
+		{Key: "adguard_password", Label: "AdGuard password", Type: plugin.Secret, Group: "VPN redirects"},
+		{Key: "vpn_redirect_gateways", Label: "Redirect gateways", Type: plugin.Text, Placeholder: "RegionA=192.0.2.20:/etc/sniproxy/domains.map", Help: "Comma-separated Name=IP or Name=IP:/path/to/domains.map entries for SNI-proxy VPN gateways.", Group: "VPN redirects"},
 	}}
 }
 func (n *Network) Configure(c plugin.Config) error {
@@ -141,6 +147,7 @@ func (n *Network) Close() error {
 	n.base, n.token = "", ""
 	n.extra = nil
 	n.answers = nil
+	n.redirectGateways = nil
 	n.cache = nil
 	n.cacheBytes = 0
 	return nil
@@ -172,6 +179,14 @@ func (n *Network) hostQuery(kind string) string {
 }
 func (n *Network) Test(ctx context.Context) plugin.TestResult {
 	if n.base == "" {
+		if n.extraText("adguard_url") != "" {
+			msg, err := n.adguardStatus(ctx)
+			check := plugin.Check{Name: "AdGuard Home", OK: err == nil, Message: msg}
+			if err != nil {
+				check.Message = err.Error()
+			}
+			return plugin.TestResult{OK: check.OK, Message: check.Message, Checks: []plugin.Check{check}}
+		}
 		return plugin.TestResult{OK: len(n.extra) > 0, Message: "Optional services configured; open their views to read status"}
 	}
 	result := plugin.TestResult{OK: true, Checks: []plugin.Check{}}
@@ -195,6 +210,15 @@ func (n *Network) Test(ctx context.Context) plugin.TestResult {
 			check.Message = "Prometheus query failed"
 		} else if len(samples) > 0 {
 			check.Message = "Data present"
+		}
+		result.Checks = append(result.Checks, check)
+		result.OK = result.OK && check.OK
+	}
+	if n.extraText("adguard_url") != "" {
+		msg, err := n.adguardStatus(ctx)
+		check := plugin.Check{Name: "AdGuard Home", OK: err == nil, Message: msg}
+		if err != nil {
+			check.Message = err.Error()
 		}
 		result.Checks = append(result.Checks, check)
 		result.OK = result.OK && check.OK
@@ -226,7 +250,7 @@ func (n *Network) Alerts(ctx context.Context) ([]plugin.Alert, error) {
 	return alerts, nil
 }
 func (n *Network) text(s string) string {
-	for _, key := range []string{"qbit_password"} {
+	for _, key := range []string{"qbit_password", "adguard_password"} {
 		if secret := n.extraText(key); secret != "" {
 			s = strings.ReplaceAll(s, secret, "[redacted]")
 		}
