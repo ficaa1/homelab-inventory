@@ -29,14 +29,17 @@ func (h redirectTestHost) Logf(string, ...any) {
 func (h redirectTestHost) Now() time.Time { return time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC) }
 
 type fakeAdGuard struct {
-	mu              sync.Mutex
-	rewrites        []adguardRewrite
-	globalEnabled   *bool
-	user            string
-	pass            string
-	failAddDomain   string
-	failDelDomain   string
-	addCallSequence []string
+	mu               sync.Mutex
+	rewrites         []adguardRewrite
+	globalEnabled    *bool
+	user             string
+	pass             string
+	failAddDomain    string
+	failDelDomain    string
+	failListStatus   int
+	acceptBeforeFail bool
+	onAdd            func(adguardRewrite)
+	addCallSequence  []string
 }
 
 func (f *fakeAdGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -57,6 +60,10 @@ func (f *fakeAdGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		json.NewEncoder(w).Encode(map[string]bool{"enabled": *f.globalEnabled})
 	case "GET /control/rewrite/list":
+		if f.failListStatus != 0 {
+			http.Error(w, "injected list failure", f.failListStatus)
+			return
+		}
 		json.NewEncoder(w).Encode(f.rewrites)
 	case "POST /control/rewrite/add":
 		var rw adguardRewrite
@@ -65,7 +72,13 @@ func (f *fakeAdGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.addCallSequence = append(f.addCallSequence, "add:"+rw.Domain+"->"+rw.Answer)
+		if f.onAdd != nil {
+			f.onAdd(rw)
+		}
 		if f.failAddDomain != "" && rw.Domain == f.failAddDomain {
+			if f.acceptBeforeFail {
+				f.rewrites = append(f.rewrites, rw)
+			}
 			http.Error(w, "injected failure", http.StatusInternalServerError)
 			return
 		}
@@ -94,6 +107,16 @@ func (f *fakeAdGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.addCallSequence = append(f.addCallSequence, "del:"+rw.Domain+"->"+rw.Answer)
 		if f.failDelDomain != "" && rw.Domain == f.failDelDomain {
+			if f.acceptBeforeFail {
+				next := make([]adguardRewrite, 0, len(f.rewrites))
+				for _, cur := range f.rewrites {
+					if cur.Domain == rw.Domain && cur.Answer == rw.Answer {
+						continue
+					}
+					next = append(next, cur)
+				}
+				f.rewrites = next
+			}
 			http.Error(w, "injected delete failure", http.StatusInternalServerError)
 			return
 		}
@@ -226,8 +249,21 @@ func TestMapParserSymlinkAndPreMutationProtection(t *testing.T) {
 	if err := os.Symlink(outside, mapA); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.writeGatewayMap(gw, []string{"media.example"}); err == nil {
-		t.Fatal("expected write over symlinked domains.map to fail")
+	if h, err := n.openValidatedGatewayMap(gw, true); err == nil {
+		h.Close()
+		t.Fatal("expected open over symlinked domains.map to fail")
+	}
+	// Intra-root symlink directory must also be rejected atomically via O_NOFOLLOW.
+	realDir := filepath.Join(n.host.CacheDir(), redirectsSubDir, "otherdir")
+	_ = os.MkdirAll(realDir, 0o755)
+	gwDir := filepath.Join(n.host.CacheDir(), redirectsSubDir, gw.ID)
+	_ = os.RemoveAll(gwDir)
+	if err := os.Symlink(realDir, gwDir); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := n.openValidatedGatewayMap(gw, true); err == nil {
+		h.Close()
+		t.Fatal("expected open over symlinked gateway directory to fail")
 	}
 }
 
@@ -410,4 +446,259 @@ func TestRedirectsLifecycleFailuresAndDuplicates(t *testing.T) {
 	if strings.Contains(n.text("leaked synthetic-secret here"), "synthetic-secret") {
 		t.Fatal("adguard_password was not redacted by n.text")
 	}
+}
+
+func TestRedirectsEdgeCasesAndRecovery(t *testing.T) {
+	ctx := context.Background()
+
+	// A. Reversed duplicate order ([disabled, enabled]) must import enabled and never delete the live copy on Sync.
+	t.Run("reversed duplicate order preserves live rewrite", func(t *testing.T) {
+		dir := t.TempDir()
+		en, dis := true, false
+		ag := &fakeAdGuard{
+			rewrites: []adguardRewrite{
+				{Domain: "dup.example", Answer: "192.0.2.10", Enabled: &dis},
+				{Domain: "dup.example", Answer: "192.0.2.10", Enabled: &en},
+			},
+		}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if err != nil || resp.Status != 200 {
+			t.Fatalf("sync failed: %d %v %s", resp.Status, err, resp.Body)
+		}
+		foundLive := false
+		for _, rw := range ag.rewrites {
+			if rw.Domain == "dup.example" && rw.Answer == "192.0.2.10" && rw.isEnabled() {
+				foundLive = true
+			}
+		}
+		if !foundLive {
+			t.Fatalf("sync deleted live rewrite when disabled duplicate appeared first: %+v", ag.rewrites)
+		}
+	})
+
+	// B. Interrupted batch add (accepted before timeout), interrupted delete (accepted before timeout),
+	// multi-op journal preservation on partial Sync failure, and delete of a pending move destination.
+	t.Run("write-ahead recovery and multi-op journal", func(t *testing.T) {
+		dir := t.TempDir()
+		ag := &fakeAdGuard{acceptBeforeFail: true}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10:allowlist, RegionB=192.0.2.11:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Batch add times out AFTER AdGuard accepted first.example -> group must be preserved.
+		ag.mu.Lock()
+		ag.failAddDomain = "first.example"
+		ag.mu.Unlock()
+		resp, _ := n.API(ctx, plugin.APIRequest{
+			Method: "POST",
+			Path:   "redirects",
+			Body:   []byte(`{"domains":["first.example","second.example"],"gatewayIp":"192.0.2.10","group":"Media"}`),
+		})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on failed batch add, got %d", resp.Status)
+		}
+		ag.mu.Lock()
+		ag.failAddDomain = ""
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "GET", Path: "redirects"})
+		var ans redirectsAnswer
+		json.Unmarshal(resp.Body, &ans)
+		gotGroup := ""
+		for _, r := range ans.Redirects {
+			if r.Domain == "first.example" {
+				gotGroup = r.Group
+			}
+		}
+		if gotGroup != "Media" {
+			t.Fatalf("expected group Media preserved after accepted-then-failed batch add, got %q (%+v)", gotGroup, ans.Redirects)
+		}
+
+		// 2. Direct delete times out AFTER AdGuard deleted -> Sync must NOT recreate it.
+		ag.mu.Lock()
+		ag.failDelDomain = "first.example"
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{
+			Method: "DELETE",
+			Path:   "redirects",
+			Body:   []byte(`{"domain":"first.example","gatewayIp":"192.0.2.10"}`),
+		})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on failed delete, got %d", resp.Status)
+		}
+		ag.mu.Lock()
+		ag.failDelDomain = ""
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if resp.Status != 200 {
+			t.Fatalf("sync after interrupted delete: %d %s", resp.Status, resp.Body)
+		}
+		for _, rw := range ag.rewrites {
+			if rw.Domain == "first.example" {
+				t.Fatalf("sync recreated deleted rewrite: %+v", ag.rewrites)
+			}
+		}
+
+		// 3. Two pending moves where op[0] fails on Sync must preserve op[1], and deleting a move destination
+		// must prune the pending move so Sync never recreates the deleted destination.
+		ag.mu.Lock()
+		ag.acceptBeforeFail = false
+		ag.mu.Unlock()
+		_, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["m1.example","m2.example"],"gatewayIp":"192.0.2.10"}`)})
+		ag.mu.Lock()
+		ag.failDelDomain = "m1.example"
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"m1.example","gatewayIp":"192.0.2.10","newGatewayIp":"192.0.2.11","enabled":true}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on move m1, got %d", resp.Status)
+		}
+		ag.mu.Lock()
+		ag.failDelDomain = "m2.example"
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "PUT", Path: "redirects", Body: []byte(`{"domain":"m2.example","gatewayIp":"192.0.2.10","newGatewayIp":"192.0.2.11","enabled":true}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 on move m2, got %d", resp.Status)
+		}
+		// Sync fails on m1 delete -> m2 op MUST remain in PendingOps!
+		ag.mu.Lock()
+		ag.failDelDomain = "m1.example"
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if resp.Status != 502 {
+			t.Fatalf("expected 502 when op[0] fails in sync, got %d", resp.Status)
+		}
+		sf, _, err := n.loadStoredState()
+		if err != nil || len(sf.PendingOps) != 2 {
+			t.Fatalf("expected both pending ops preserved after op[0] failure, got %d (%v)", len(sf.PendingOps), err)
+		}
+
+		// Delete m2's destination (192.0.2.11), then clear injected errors and run Sync:
+		// m2 must NOT be recreated on 192.0.2.11, and old m1/m2 on 192.0.2.10 must be cleaned up!
+		ag.mu.Lock()
+		ag.failDelDomain = ""
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "DELETE", Path: "redirects", Body: []byte(`{"domain":"m2.example","gatewayIp":"192.0.2.11"}`)})
+		if resp.Status != 200 {
+			t.Fatalf("delete m2 destination: %d %s", resp.Status, resp.Body)
+		}
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if resp.Status != 200 {
+			t.Fatalf("final sync: %d %s", resp.Status, resp.Body)
+		}
+		for _, rw := range ag.rewrites {
+			if rw.Domain == "m2.example" {
+				t.Fatalf("m2.example should be absent on all gateways after delete+sync, got %+v", ag.rewrites)
+			}
+			if rw.Domain == "m1.example" && rw.Answer == "192.0.2.10" {
+				t.Fatalf("m1.example old gateway rewrite should be removed after sync, got %+v", ag.rewrites)
+			}
+		}
+	})
+
+	// C. Sync stages domains.map BEFORE publishing DNS rewrites.
+	t.Run("sync stages allowlist before DNS add", func(t *testing.T) {
+		dir := t.TempDir()
+		mapFile := gwMapPath(dir, "regiona")
+		mapSeenBeforeDNS := false
+		ag := &fakeAdGuard{
+			onAdd: func(rw adguardRewrite) {
+				if rw.Domain == "staged.example" {
+					if b, err := os.ReadFile(mapFile); err == nil && strings.Contains(string(b), "staged.example 1;") {
+						mapSeenBeforeDNS = true
+					}
+				}
+			},
+		}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "RegionA=192.0.2.10:allowlist",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.saveStoredState(storedRedirectFile{
+			Redirects: []storedRedirect{{Domain: "staged.example", GatewayIP: "192.0.2.10", Enabled: true, PendingSync: true}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects/sync", Body: []byte(`{}`)})
+		if err != nil || resp.Status != 200 {
+			t.Fatalf("sync failed: %d %v %s", resp.Status, err, resp.Body)
+		}
+		if !mapSeenBeforeDNS {
+			t.Fatal("Sync published DNS rewrite before staging destination domains.map")
+		}
+	})
+
+	// D. AdGuard 503 outage must never report DNS-only rules as active.
+	t.Run("adguard 503 outage does not count DNS-only rules as active", func(t *testing.T) {
+		dir := t.TempDir()
+		ag := &fakeAdGuard{}
+		srv := httptest.NewServer(ag)
+		defer srv.Close()
+		n := New(redirectTestHost{client: srv.Client(), dir: dir}).(*Network)
+		if err := n.Configure(plugin.Config{
+			"adguard_url":           srv.URL,
+			"vpn_redirect_gateways": "DNSOnly=192.0.2.20",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := n.API(ctx, plugin.APIRequest{Method: "POST", Path: "redirects", Body: []byte(`{"domains":["outage.example"],"gatewayIp":"192.0.2.20"}`)})
+		if err != nil || resp.Status != 200 {
+			t.Fatalf("add failed: %d %v %s", resp.Status, err, resp.Body)
+		}
+		ag.mu.Lock()
+		ag.failListStatus = http.StatusServiceUnavailable
+		ag.mu.Unlock()
+		resp, _ = n.API(ctx, plugin.APIRequest{Method: "GET", Path: "redirects"})
+		var ans redirectsAnswer
+		json.Unmarshal(resp.Body, &ans)
+		if ans.AdguardStatus != "unavailable" || ans.ActiveCount != 0 || len(ans.Redirects) != 1 || ans.Redirects[0].Status != "unavailable" {
+			t.Fatalf("outage must not report active rules: %+v", ans)
+		}
+	})
+
+	// E. Writer rejects >1 MiB redirect state before overwriting an existing readable snapshot.
+	t.Run("state writer enforces 1 MiB cap", func(t *testing.T) {
+		dir := t.TempDir()
+		n := New(redirectTestHost{client: http.DefaultClient, dir: dir}).(*Network)
+		small := storedRedirectFile{
+			Redirects: []storedRedirect{{Domain: "ok.example", GatewayIP: "192.0.2.10", Enabled: true}},
+		}
+		if err := n.saveStoredState(small); err != nil {
+			t.Fatalf("initial small save failed: %v", err)
+		}
+		huge := storedRedirectFile{Redirects: make([]storedRedirect, 0, 8000)}
+		for i := 0; i < 8000; i++ {
+			huge.Redirects = append(huge.Redirects, storedRedirect{
+				Domain:    "d" + strings.Repeat("a", 30) + "-" + string(rune('a'+i%26)) + "-" + string(rune('a'+(i/26)%26)) + "-" + string(rune('a'+(i/676)%26)) + ".example",
+				GatewayIP: "192.0.2.10",
+				Group:     strings.Repeat("g", 60),
+				Enabled:   true,
+			})
+		}
+		if err := n.saveStoredState(huge); err == nil {
+			t.Fatal("expected saveStoredState to reject >1 MiB snapshot")
+		}
+		loaded, _, err := n.loadStoredState()
+		if err != nil || len(loaded.Redirects) != 1 || loaded.Redirects[0].Domain != "ok.example" {
+			t.Fatalf("existing state should remain readable after oversized save rejection: %v %+v", err, loaded)
+		}
+	})
 }

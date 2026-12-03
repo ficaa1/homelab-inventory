@@ -5462,20 +5462,30 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
 
   var toastEl = $("toast"), toastAction = $("toast-action"), toastTimer, toastUntil, toastRemaining;
   var toastHovered = false, toastFocused = false, toastActive = false, toastPersistent = false, toastOwner = "";
+  var persistentToasts = Object.create(null);
 
-  function dismissToast() {
+  function dismissToast(owner) {
+    if (owner) {
+      delete persistentToasts[owner];
+      if (!toastPersistent || toastOwner !== owner) return;
+      var nextKey = persistentToasts.core ? "core" : Object.keys(persistentToasts)[0];
+      if (nextKey) {
+        var next = persistentToasts[nextKey];
+        toastOwner = "";
+        toastPersistent = false;
+        toast(next.title, next.opts);
+        return;
+      }
+    }
     clearTimeout(toastTimer);
     toastTimer = null;
     toastActive = false;
     toastPersistent = false;
     toastOwner = "";
+    persistentToasts = Object.create(null);
     $("toast-status").textContent = "";
     conceal(toastEl, reducedMotion.matches ? FADE_OUT :
       [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(8px)" }], 120, null, true, "ease-in");
-  }
-
-  function dismissOwnedToast(owner) {
-    if (!owner || (toastPersistent && toastOwner === owner)) dismissToast();
   }
 
   function timeToast() {
@@ -5493,9 +5503,16 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
   function toast(title, opts) {
     opts = opts || {};
     if (toastPersistent && !opts.persistent) return;
-    if (toastPersistent && opts.owner && toastOwner !== opts.owner) return;
-    toastPersistent = !!opts.persistent;
-    toastOwner = toastPersistent ? (opts.owner || "") : "";
+    if (opts.persistent) {
+      var owner = opts.owner || "core";
+      persistentToasts[owner] = { title: title, opts: opts };
+      if (toastPersistent && owner !== "core" && toastOwner && toastOwner !== owner) return;
+      toastPersistent = true;
+      toastOwner = owner;
+    } else {
+      toastPersistent = false;
+      toastOwner = "";
+    }
     var kind = opts.kind === "ok" || opts.kind === "error" ? opts.kind : "info";
     var action = opts.action;
     $("toast-icon").replaceChildren(iconNode(kind === "ok" ? "check" : kind === "error" ? "x" : "info", "sm"));
@@ -9638,14 +9655,14 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
       var title = actionTitle ? actionTitle + (/[.!?]$/.test(actionTitle) ? "" : ".") + " Couldn't refresh the view."
         : "Couldn't refresh · " + reason;
       toast(title, {
-        kind: "error", persistent: true, action: { label: "Retry", fn: refreshDashboard },
+        kind: "error", persistent: true, owner: "core", action: { label: "Retry", fn: refreshDashboard },
         announcement: continuing || actionTitle ? "" : title
       });
       if (actionTitle && !continuing) announce("Couldn't refresh the view.");
     } else if (toastPersistent) {
       var retryFocused = document.activeElement === toastAction;
-      dismissToast();
-      if (retryFocused) button.focus({ preventScroll: true });
+      dismissToast("core");
+      if (retryFocused && !toastPersistent) button.focus({ preventScroll: true });
     }
   }
 
@@ -10668,7 +10685,7 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
     h: h, str: str, esc: esc, ago: ago, fromNow: fromNow, bytes: bytes, dur: dur,
     iconNode: iconNode, pill: pill, stateBox: stateBox, notice: notice, skeleton: skeleton,
     openDrawer: openDrawer, closeDrawer: closeDrawer, confirmDrawer: confirmDrawer, drawerIsOpen: drawerIsOpen,
-    drawerExists: drawerExists, updateDrawer: updateDrawer, fadePlan: fadePlan, toast: toast, dismissToast: dismissOwnedToast, go: go,
+    drawerExists: drawerExists, updateDrawer: updateDrawer, fadePlan: fadePlan, toast: toast, dismissToast: dismissToast, go: go,
     prepareListTable: prepareListTable,
     // GET and mutation helpers for the plugin's own API; a 401 opens the gate.
     get: function (id, path, signal) { return api(pagePath(id, path), signal).catch(pageFail); },

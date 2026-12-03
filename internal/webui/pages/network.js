@@ -67,7 +67,7 @@
       h("h2", {}, [HI.iconNode(icon, "sm"), label, h("span", { class: "net-chips" }, chips || [])])].concat(body));
   }
   function details(key, cls, summary, detail) {
-    return h("details", { class: cls, "data-hn": key, open: !!open[key] }, [h("summary", {}, summary), h("div", { class: "ops-detail" }, detail)]);
+    return h("details", { class: cls, "data-hn": key, open: !!open[key] }, [h("summary", { "data-hn-focus": "details:" + key }, summary), h("div", { class: "ops-detail" }, detail)]);
   }
   function facts(rows) {
     var dl = h("dl", { class: "protection-facts" });
@@ -376,6 +376,7 @@
 
   function redirectStatusChip(rule) {
     if (rule.status === "conflict") return chip("Conflict", "crit", rule.driftReason || "Conflicting AdGuard rewrite");
+    if (rule.status === "unavailable") return chip("Unverified", "warn", rule.driftReason || "AdGuard Home is unavailable");
     if (rule.status === "disabled") return chip("Disabled", "warn", rule.driftReason || "AdGuard DNS rewrites are globally disabled");
     if (rule.status === "drift") return chip("Drift", "warn", rule.driftReason || (rule.inAdguard ? "Missing from SNI proxy allowlist" : "Missing from AdGuard rewrites"));
     if (rule.status === "pending") return chip("Pending reload", "warn", rule.driftReason || "Allowlist written; awaiting gateway reload");
@@ -594,20 +595,27 @@
 
   function toggleRedirect(rule, enabled, inputEl, errSlot) {
     var mine = s;
+    var hadFocus = document.activeElement === inputEl;
+    var focusKey = hadFocus && inputEl.getAttribute ? inputEl.getAttribute("data-hn-focus") : null;
+    var fallbackKey = hadFocus && inputEl.getAttribute ? inputEl.getAttribute("data-hn-fallback") : null;
     inputEl.disabled = true;
     errSlot.hidden = true;
     HI.send(ID, "redirects", "PUT", { domain: rule.domain, gatewayIp: rule.gatewayIp, enabled: enabled }, { operator: true }).then(function (ans) {
       if (s === mine) {
         mine.data.redirects = ans;
         mine.when.redirects = Date.now();
-        delete mine.err.redirects;
-        render();
+        if (ans && ans.status === "unavailable") mine.err.redirects = ans.message || "unavailable";
+        else delete mine.err.redirects;
+        render(focusKey, fallbackKey);
       }
       HI.toast((enabled ? "Enabled " : "Paused ") + rule.domain, { kind: "ok" });
     }, function (err) {
       if (err && err.unauthorized) return;
       inputEl.disabled = false;
       inputEl.checked = !enabled;
+      if (hadFocus && (!document.activeElement || document.activeElement === document.body) && inputEl.isConnected) {
+        inputEl.focus({ preventScroll: true });
+      }
       if (err && err.canceled) return;
       errSlot.textContent = (err && err.message) || "Could not update redirect.";
       errSlot.hidden = false;
@@ -617,6 +625,9 @@
   function syncRedirectsNow(btn) {
     if (!s || s.redirSyncing) return;
     var mine = s;
+    var hadFocus = document.activeElement === btn;
+    var focusKey = hadFocus && btn.getAttribute ? btn.getAttribute("data-hn-focus") : null;
+    var fallbackKey = hadFocus && btn.getAttribute ? btn.getAttribute("data-hn-fallback") : null;
     mine.redirSyncing = true;
     mine.redirNote = "";
     btn.disabled = true;
@@ -626,14 +637,17 @@
       if (s === mine) {
         mine.data.redirects = ans;
         mine.when.redirects = Date.now();
-        delete mine.err.redirects;
-        render();
+        if (ans && (ans.status === "unavailable" || ans.adguardStatus !== "ok")) mine.err.redirects = ans.message || "unavailable";
+        else delete mine.err.redirects;
+        render(focusKey, fallbackKey);
       }
-      if (ans && ans.adguardRewritesDisabled) {
+      if (!ans || ans.status === "unavailable" || ans.adguardStatus !== "ok") {
+        HI.toast("Redirects synced, but AdGuard could not be verified", { kind: "error" });
+      } else if (ans.adguardRewritesDisabled) {
         HI.toast("Redirects saved, but AdGuard DNS rewrites are disabled", { kind: "info" });
-      } else if (ans && ans.driftCount > 0) {
+      } else if (ans.driftCount > 0) {
         HI.toast("Sync finished with " + ans.driftCount + " item(s) still needing attention", { kind: "error" });
-      } else if (ans && ans.pendingCount > 0) {
+      } else if (ans.pendingCount > 0) {
         HI.toast("Redirects saved; waiting for gateway allowlist reload", { kind: "info" });
       } else {
         HI.toast("Redirects synced and verified", { kind: "ok" });
@@ -643,7 +657,7 @@
       if (err && err.unauthorized) return;
       if (s === mine) {
         if (!(err && err.canceled)) mine.redirNote = (err && err.message) || "Could not sync redirects.";
-        render();
+        render(focusKey, fallbackKey);
       }
     });
   }
@@ -740,6 +754,7 @@
               role: "switch",
               class: "hn-redir-switch",
               "data-hn-focus": "redir-sw:" + rkey,
+              "data-hn-fallback": "redir-add",
               checked: !!rule.enabled,
               "aria-label": (rule.enabled ? "Pause " : "Enable ") + rule.domain
             });
@@ -1099,7 +1114,7 @@
     return h("span", { class: "pv-stamp" + (failed ? " stale" : ""), title: new Date(s.at).toLocaleString() + " · refreshes every minute" },
       [(failed ? "Some sources failed · " : "Updated ") + new Date(s.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })]);
   }
-  function render() {
+  function render(restoreFocus, restoreFallback) {
     if (!s) return;
     var main = [], v = s.view;
     if (v === "overview") {
@@ -1125,6 +1140,10 @@
     var inMain = activeEl && s.main && s.main.contains(activeEl) && activeEl.getAttribute;
     var focusKey = inMain ? activeEl.getAttribute("data-hn-focus") : null;
     var fallbackKey = inMain ? activeEl.getAttribute("data-hn-fallback") : null;
+    if (!focusKey && restoreFocus && (!activeEl || activeEl === document.body)) {
+      focusKey = restoreFocus;
+      fallbackKey = restoreFallback || null;
+    }
     s.main.replaceChildren.apply(s.main, main);
     if (focusKey) {
       var nodes = s.main.querySelectorAll("[data-hn-focus]"), match = null, fallback = null;
