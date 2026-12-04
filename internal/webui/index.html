@@ -5024,12 +5024,12 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
     });
   }
 
-  function confirmDrawer(title, consequence, label, pending, run, destructive) {
+  function confirmDrawer(title, consequence, label, pending, run, destructive, opener) {
     var html = '<h3>' + esc(title) + '</h3><p>' + esc(consequence) + '</p><div class="actions">' +
       '<button class="btn" id="confirm-cancel" type="button">Cancel</button>' +
       '<button class="btn primary' + (destructive ? ' destructive' : '') + '" id="confirm-run" type="button">' + esc(label) + '</button></div>' +
       '<div id="confirm-status" class="sub" role="status"></div>';
-    var id = openConfirmation(html, null, null, "#confirm-cancel");
+    var id = openConfirmation(html, null, opener, "#confirm-cancel");
     $("confirm-run").onclick = function () {
       var button = this, status = $("confirm-status");
       button.disabled = true;
@@ -5461,13 +5461,28 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
   // ------------------------------------------------------------ toast
 
   var toastEl = $("toast"), toastAction = $("toast-action"), toastTimer, toastUntil, toastRemaining;
-  var toastHovered = false, toastFocused = false, toastActive = false, toastPersistent = false;
+  var toastHovered = false, toastFocused = false, toastActive = false, toastPersistent = false, toastOwner = "";
+  var persistentToasts = Object.create(null);
 
-  function dismissToast() {
+  function dismissToast(owner) {
+    if (owner) {
+      delete persistentToasts[owner];
+      if (!toastPersistent || toastOwner !== owner) return;
+      var nextKey = persistentToasts.core ? "core" : Object.keys(persistentToasts)[0];
+      if (nextKey) {
+        var next = persistentToasts[nextKey];
+        toastOwner = "";
+        toastPersistent = false;
+        toast(next.title, next.opts);
+        return;
+      }
+    }
     clearTimeout(toastTimer);
     toastTimer = null;
     toastActive = false;
     toastPersistent = false;
+    toastOwner = "";
+    persistentToasts = Object.create(null);
     $("toast-status").textContent = "";
     conceal(toastEl, reducedMotion.matches ? FADE_OUT :
       [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(8px)" }], 120, null, true, "ease-in");
@@ -5488,7 +5503,16 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
   function toast(title, opts) {
     opts = opts || {};
     if (toastPersistent && !opts.persistent) return;
-    toastPersistent = !!opts.persistent;
+    if (opts.persistent) {
+      var owner = opts.owner || "core";
+      persistentToasts[owner] = { title: title, opts: opts };
+      if (toastPersistent && owner !== "core" && toastOwner && toastOwner !== owner) return;
+      toastPersistent = true;
+      toastOwner = owner;
+    } else {
+      toastPersistent = false;
+      toastOwner = "";
+    }
     var kind = opts.kind === "ok" || opts.kind === "error" ? opts.kind : "info";
     var action = opts.action;
     $("toast-icon").replaceChildren(iconNode(kind === "ok" ? "check" : kind === "error" ? "x" : "info", "sm"));
@@ -5700,6 +5724,16 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
     else $("drawer-close").focus({ preventScroll: true });
   }
 
+  var drawerReturnKey = "", drawerReturnFallbackKey = "";
+  function findFocusKey(key) {
+    if (!key) return null;
+    var nodes = document.querySelectorAll("[data-hn-focus]");
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute("data-hn-focus") === key) return nodes[i];
+    }
+    return null;
+  }
+
   function openDrawer(html, label, opener, confirmation) {
     drawerParent = null;
     drawer.classList.toggle("is-confirm", !!confirmation);
@@ -5707,6 +5741,8 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
     if (hidden || (opening && !phone())) {
       drawerReturnFocus = opener || document.activeElement;
       drawerReturnRow = phone() ? listOpener(opener) : null;
+      drawerReturnKey = drawerReturnFocus && drawerReturnFocus.getAttribute ? (drawerReturnFocus.getAttribute("data-hn-focus") || "") : "";
+      drawerReturnFallbackKey = drawerReturnFocus && drawerReturnFocus.getAttribute ? (drawerReturnFocus.getAttribute("data-hn-fallback") || "") : "";
     }
     var opacity = hidden ? 0 : Number(getComputedStyle(drawer).opacity);
     var id = ++drawerID;
@@ -5819,6 +5855,9 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
     }
     if (restoreFocus) {
       var target = phone() && drawerReturnRow ? findListOpener(drawerReturnRow) : drawerReturnFocus;
+      if ((!target || !target.isConnected) && drawerReturnKey) {
+        target = findFocusKey(drawerReturnKey) || findFocusKey(drawerReturnFallbackKey);
+      }
       if (target && target.isConnected) target.focus({ preventScroll: true });
     }
   }
@@ -9616,14 +9655,14 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
       var title = actionTitle ? actionTitle + (/[.!?]$/.test(actionTitle) ? "" : ".") + " Couldn't refresh the view."
         : "Couldn't refresh · " + reason;
       toast(title, {
-        kind: "error", persistent: true, action: { label: "Retry", fn: refreshDashboard },
+        kind: "error", persistent: true, owner: "core", action: { label: "Retry", fn: refreshDashboard },
         announcement: continuing || actionTitle ? "" : title
       });
       if (actionTitle && !continuing) announce("Couldn't refresh the view.");
     } else if (toastPersistent) {
       var retryFocused = document.activeElement === toastAction;
-      dismissToast();
-      if (retryFocused) button.focus({ preventScroll: true });
+      dismissToast("core");
+      if (retryFocused && !toastPersistent) button.focus({ preventScroll: true });
     }
   }
 
@@ -10645,14 +10684,23 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
   window.HI = {
     h: h, str: str, esc: esc, ago: ago, fromNow: fromNow, bytes: bytes, dur: dur,
     iconNode: iconNode, pill: pill, stateBox: stateBox, notice: notice, skeleton: skeleton,
-    openDrawer: openDrawer, closeDrawer: closeDrawer, drawerIsOpen: drawerIsOpen,
-    drawerExists: drawerExists, updateDrawer: updateDrawer, fadePlan: fadePlan, toast: toast, go: go,
+    openDrawer: openDrawer, closeDrawer: closeDrawer, confirmDrawer: confirmDrawer, drawerIsOpen: drawerIsOpen,
+    drawerExists: drawerExists, updateDrawer: updateDrawer, fadePlan: fadePlan, toast: toast, dismissToast: dismissToast, go: go,
     prepareListTable: prepareListTable,
     // GET and mutation helpers for the plugin's own API; a 401 opens the gate.
     get: function (id, path, signal) { return api(pagePath(id, path), signal).catch(pageFail); },
     // opts.operator sends the operator credential (prompted once per session)
-    // for routes the plugin gates like operator actions.
-    send: function (id, path, method, body) { return write(pagePath(id, path), method || "POST", body === undefined ? {} : body).catch(pageFail); },
+    // when not signed in via a browser session, for routes gated like operator actions.
+    send: function (id, path, method, body, opts) {
+      var extra;
+      if (opts && opts.operator && !(auth.status && auth.status.signed_in)) {
+        try { extra = operatorHeaders(); } catch (err) { return Promise.reject(err); }
+      }
+      return write(pagePath(id, path), method || "POST", body === undefined ? {} : body, undefined, extra).catch(function (err) {
+        if (extra && err && err.status === 403) sessionStorage.removeItem(OPERATOR_KEY);
+        return pageFail(err);
+      });
+    },
     // A picture from the plugin's API or image route, as a blob URL (an <img>
     // cannot send the token). Callers revoke it when they drop the image.
     image: function (id, path, signal) {

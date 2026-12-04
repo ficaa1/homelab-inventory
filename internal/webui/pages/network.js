@@ -7,7 +7,7 @@
   var REFRESH = 60000;
   var VIEW_LOADS = {
     overview: ["summary", "metrics", "routes"],
-    vpn: ["summary", "metrics"],
+    vpn: ["summary", "metrics", "redirects"],
     traffic: ["metrics", "traffic"],
     routes: ["routes"],
     seeding: ["summary", "torrents"],
@@ -67,7 +67,7 @@
       h("h2", {}, [HI.iconNode(icon, "sm"), label, h("span", { class: "net-chips" }, chips || [])])].concat(body));
   }
   function details(key, cls, summary, detail) {
-    return h("details", { class: cls, "data-hn": key, open: !!open[key] }, [h("summary", {}, summary), h("div", { class: "ops-detail" }, detail)]);
+    return h("details", { class: cls, "data-hn": key, open: !!open[key] }, [h("summary", { "data-hn-focus": "details:" + key }, summary), h("div", { class: "ops-detail" }, detail)]);
   }
   function facts(rows) {
     var dl = h("dl", { class: "protection-facts" });
@@ -352,6 +352,463 @@
     return card(stale ? "net-stale" : "", "pulse", "Quality", stale ? [ageChip(sampleAge(["pingRtt", "pingLoss", "dnsLatency"].filter(panelStale)))] : [], body);
   }
 
+  // ------------------------------------------------------------ VPN redirects
+
+  function redirectsOverviewCard() {
+    var sum = s.data.summary, rc = sum && sum.redirects;
+    if (!rc || !rc.configured) return null;
+    var chips = [chip(rc.active + " active", rc.active > 0 ? "ok" : "", "Verified active DNS + SNI redirects")];
+    if (rc.pending > 0) chips.push(chip(rc.pending + " pending", "warn", "Allowlist written; awaiting gateway reload"));
+    if (rc.paused > 0) chips.push(chip(rc.paused + " paused", "", "Paused redirects"));
+    if (rc.drift > 0) chips.push(chip(rc.drift + " attention", "warn", "Drift, conflict, or disabled rewrites"));
+    if (rc.status === "unavailable") chips.push(chip("Unavailable", "crit", "AdGuard Home unreachable"));
+    var desc = rc.gateways === 1 ? "Domains rewritten in AdGuard to your VPN SNI proxy." : "Domains rewritten across " + rc.gateways + " VPN SNI-proxy gateways.";
+    return h("section", { class: "ops-card ops-wide net-card hn-redir-bar" }, [
+      h("div", { class: "hn-redir-bar-inner" }, [
+        h("div", { class: "hn-redir-bar-copy" }, [
+          h("div", { class: "hn-redir-bar-title" }, [HI.iconNode("globe", "sm"), h("b", { text: "VPN redirects" }), h("span", { class: "net-chips" }, chips)]),
+          h("span", { class: "ops-muted", text: desc })
+        ]),
+        link("vpn", "Manage redirects")
+      ])
+    ]);
+  }
+
+  function redirectStatusChip(rule) {
+    if (rule.status === "conflict") return chip("Conflict", "crit", rule.driftReason || "Conflicting AdGuard rewrite");
+    if (rule.status === "unavailable") return chip("Unverified", "warn", rule.driftReason || "AdGuard Home is unavailable");
+    if (rule.status === "disabled") return chip("Disabled", "warn", rule.driftReason || "AdGuard DNS rewrites are globally disabled");
+    if (rule.status === "drift") return chip("Drift", "warn", rule.driftReason || (rule.inAdguard ? "Missing from SNI proxy allowlist" : "Missing from AdGuard rewrites"));
+    if (rule.status === "pending") return chip("Pending reload", "warn", rule.driftReason || "Allowlist written; awaiting gateway reload");
+    if (rule.status === "active") return chip("Active", "ok", "Routed via " + rule.gatewayName);
+    return chip("Paused", "", "Saved but not active in AdGuard or SNI proxy");
+  }
+
+  function broaderWildcard(rule) {
+    var r = s && s.data.redirects, list = r && Array.isArray(r.redirects) ? r.redirects : [];
+    var d = String(rule.domain || "");
+    if (!d) return "";
+    var isWild = d.indexOf("*.") === 0;
+    var base = isWild ? d.slice(2) : d;
+    var parts = base.split(".");
+    for (var i = 1; i < parts.length - 1; i++) {
+      var cand = "*." + parts.slice(i).join(".");
+      for (var j = 0; j < list.length; j++) {
+        if (list[j].enabled && list[j].gatewayIp === rule.gatewayIp && list[j].domain === cand && list[j].domain !== d) return cand;
+      }
+    }
+    return "";
+  }
+
+  function redirectGroups(rules) {
+    var order = [], map = Object.create(null);
+    rules.forEach(function (r) {
+      var name = r.group || "Other";
+      if (!map[name]) { map[name] = []; order.push(name); }
+      map[name].push(r);
+    });
+    return order.map(function (name) { return { name: name, items: map[name] }; });
+  }
+
+  function openAddRedirectDrawer(opener) {
+    if (!s || !s.data.redirects) return;
+    var r = s.data.redirects, gws = Array.isArray(r.gateways) ? r.gateways : [];
+    if (!gws.length) return;
+    var existingGroups = [];
+    (r.redirects || []).forEach(function (x) { if (x.group && existingGroups.indexOf(x.group) === -1) existingGroups.push(x.group); });
+    var domInput = h("textarea", { id: "hn-redir-domains", class: "hn-redir-input", rows: "4", placeholder: "example.com\n*.example.com", autocomplete: "off", spellcheck: "false" });
+    var groupInput = h("input", { id: "hn-redir-group", class: "hn-redir-input", type: "text", maxlength: "64", placeholder: "Streaming (optional)", list: existingGroups.length ? "hn-redir-groups" : null });
+    var gwSelect = h("select", { id: "hn-redir-gw", class: "hn-redir-input" }, gws.map(function (g) {
+      return h("option", { value: g.ip, text: g.name + " (" + g.ip + ")" });
+    }));
+    if (s.redirGateway && gws.some(function (g) { return g.ip === s.redirGateway; })) gwSelect.value = s.redirGateway;
+    var errBox = h("div", { class: "hn-redir-err", role: "alert", hidden: true });
+    var submitBtn = h("button", { class: "btn primary", type: "submit", text: "Add redirect" });
+    var cancelBtn = h("button", { class: "btn", type: "button", text: "Cancel", onclick: function () { HI.closeDrawer(); } });
+    var formKids = [
+      h("h3", { text: "Add VPN redirect" }),
+      h("p", { class: "ops-muted", text: "Selected domains are rewritten in AdGuard Home and added to the gateway's SNI proxy allowlist." }),
+      h("div", { class: "hn-redir-field" }, [
+        h("label", { for: "hn-redir-domains", text: "Domains" }),
+        domInput,
+        h("span", { class: "hn-redir-help", text: "One per line or comma-separated. Use *.example.com for subdomains." })
+      ]),
+      h("div", { class: "hn-redir-field" }, [
+        h("label", { for: "hn-redir-group", text: "Site group" }),
+        groupInput,
+        existingGroups.length ? h("datalist", { id: "hn-redir-groups" }, existingGroups.map(function (g) { return h("option", { value: g }); })) : null,
+        h("span", { class: "hn-redir-help", text: "Groups related main and CDN domains together in the list." })
+      ]),
+      h("div", { class: "hn-redir-field" }, [
+        h("label", { for: "hn-redir-gw", text: "VPN gateway" }),
+        gwSelect
+      ]),
+      errBox,
+      h("div", { class: "actions hn-redir-drawer-actions" }, [cancelBtn, submitBtn])
+    ];
+    var form = h("form", { class: "hn-redir-form" }, formKids);
+    var drawerId = null;
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var raw = domInput.value.split(/[\n,]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+      if (!raw.length) {
+        errBox.textContent = "Enter at least one domain such as example.com or *.example.com.";
+        errBox.hidden = false;
+        domInput.focus();
+        return;
+      }
+      errBox.hidden = true;
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Adding…";
+      var mine = s;
+      HI.send(ID, "redirects", "POST", { domains: raw, gatewayIp: gwSelect.value, group: groupInput.value.trim() }, { operator: true }).then(function (ans) {
+        if (s === mine) {
+          mine.data.redirects = ans;
+          mine.when.redirects = Date.now();
+          delete mine.err.redirects;
+          render();
+        }
+        if (drawerId != null && HI.drawerExists(drawerId)) HI.closeDrawer();
+        HI.toast(raw.length === 1 ? "Redirect added for " + raw[0] : "Added " + raw.length + " redirects", { kind: "ok" });
+      }, function (err) {
+        if (err && err.unauthorized) return;
+        if (err && err.canceled) { submitBtn.disabled = false; submitBtn.textContent = "Add redirect"; return; }
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Add redirect";
+        errBox.textContent = (err && err.message) || "Could not add redirect. Check AdGuard Home and try again.";
+        errBox.hidden = false;
+      });
+    });
+    drawerId = HI.openDrawer(form, "Add VPN redirect", opener);
+  }
+
+  function openEditRedirectDrawer(rule, opener) {
+    if (!s || !s.data.redirects) return;
+    var r = s.data.redirects, gws = Array.isArray(r.gateways) ? r.gateways : [];
+    if (!gws.length) return;
+    var existingGroups = [];
+    (r.redirects || []).forEach(function (x) { if (x.group && existingGroups.indexOf(x.group) === -1) existingGroups.push(x.group); });
+    var domInput = h("input", { id: "hn-redir-edit-domain", class: "hn-redir-input", type: "text", value: rule.domain, placeholder: "example.com or *.example.com", autocomplete: "off", spellcheck: "false" });
+    var groupInput = h("input", { id: "hn-redir-edit-group", class: "hn-redir-input", type: "text", maxlength: "64", value: rule.group || "", placeholder: "Streaming (optional)", list: existingGroups.length ? "hn-redir-edit-groups" : null });
+    var gwSelect = h("select", { id: "hn-redir-edit-gw", class: "hn-redir-input" }, gws.map(function (g) {
+      return h("option", { value: g.ip, text: g.name + " (" + g.ip + ")" });
+    }));
+    gwSelect.value = rule.gatewayIp;
+    var enabledSw = h("input", { id: "hn-redir-edit-enabled", type: "checkbox", role: "switch", class: "hn-redir-switch", checked: !!rule.enabled });
+    var errBox = h("div", { class: "hn-redir-err", role: "alert", hidden: true });
+    var submitBtn = h("button", { class: "btn primary", type: "submit", text: "Save changes" });
+    var cancelBtn = h("button", { class: "btn", type: "button", text: "Cancel", onclick: function () { HI.closeDrawer(); } });
+    var form = h("form", { class: "hn-redir-form" }, [
+      h("h3", { text: "Edit VPN redirect" }),
+      h("p", { class: "ops-muted", text: "Changes update both AdGuard Home DNS rewrites and the gateway SNI proxy allowlist." }),
+      h("div", { class: "hn-redir-field" }, [
+        h("label", { for: "hn-redir-edit-domain", text: "Domain" }),
+        domInput,
+        h("span", { class: "hn-redir-help", text: "Exact hostname or leading wildcard such as *.example.com." })
+      ]),
+      h("div", { class: "hn-redir-field" }, [
+        h("label", { for: "hn-redir-edit-group", text: "Site group" }),
+        groupInput,
+        existingGroups.length ? h("datalist", { id: "hn-redir-edit-groups" }, existingGroups.map(function (g) { return h("option", { value: g }); })) : null
+      ]),
+      h("div", { class: "hn-redir-field" }, [
+        h("label", { for: "hn-redir-edit-gw", text: "VPN gateway" }),
+        gwSelect
+      ]),
+      h("label", { class: "hn-redir-switch-row", for: "hn-redir-edit-enabled" }, [
+        h("span", {}, [
+          h("b", { text: "Redirect active" }),
+          h("span", { class: "hn-redir-help", text: "Turn off to pause routing without deleting this entry." })
+        ]),
+        enabledSw
+      ]),
+      errBox,
+      h("div", { class: "actions hn-redir-drawer-actions" }, [cancelBtn, submitBtn])
+    ]);
+    var drawerId = null;
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var nextDom = domInput.value.trim();
+      if (!nextDom) {
+        errBox.textContent = "Enter a domain such as example.com or *.example.com.";
+        errBox.hidden = false;
+        domInput.focus();
+        return;
+      }
+      errBox.hidden = true;
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Saving…";
+      var mine = s;
+      HI.send(ID, "redirects", "PUT", {
+        domain: rule.domain,
+        newDomain: nextDom,
+        gatewayIp: rule.gatewayIp,
+        newGatewayIp: gwSelect.value,
+        group: groupInput.value.trim(),
+        enabled: enabledSw.checked
+      }, { operator: true }).then(function (ans) {
+        if (s === mine) {
+          mine.data.redirects = ans;
+          mine.when.redirects = Date.now();
+          delete mine.err.redirects;
+          render();
+        }
+        if (drawerId != null && HI.drawerExists(drawerId)) HI.closeDrawer();
+        HI.toast("Updated redirect for " + nextDom, { kind: "ok" });
+      }, function (err) {
+        if (err && err.unauthorized) return;
+        if (err && err.canceled) { submitBtn.disabled = false; submitBtn.textContent = "Save changes"; return; }
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Save changes";
+        errBox.textContent = (err && err.message) || "Could not save redirect. Check AdGuard Home and try again.";
+        errBox.hidden = false;
+      });
+    });
+    drawerId = HI.openDrawer(form, "Edit VPN redirect", opener);
+  }
+
+  function openDeleteRedirectDrawer(rule, opener) {
+    var mine = s;
+    var wild = broaderWildcard(rule);
+    var consequence = "DNS queries for " + rule.domain + " will stop routing through " + rule.gatewayName + " (" + rule.gatewayIp + ") and it will be removed from the SNI proxy allowlist.";
+    if (wild) consequence += " Note: " + wild + " is still active on this gateway and may continue matching subdomains.";
+    HI.confirmDrawer(
+      "Remove redirect for " + rule.domain + "?",
+      consequence,
+      "Remove redirect",
+      "Removing…",
+      function () {
+        return HI.send(ID, "redirects", "DELETE", { domain: rule.domain, gatewayIp: rule.gatewayIp }, { operator: true }).then(function (ans) {
+          if (s === mine) {
+            mine.data.redirects = ans;
+            mine.when.redirects = Date.now();
+            delete mine.err.redirects;
+            render();
+          }
+          HI.toast("Removed redirect for " + rule.domain, { kind: "ok" });
+        });
+      },
+      true,
+      opener
+    );
+  }
+
+  function toggleRedirect(rule, enabled, inputEl, errSlot) {
+    var mine = s;
+    var hadFocus = document.activeElement === inputEl;
+    var focusKey = hadFocus && inputEl.getAttribute ? inputEl.getAttribute("data-hn-focus") : null;
+    var fallbackKey = hadFocus && inputEl.getAttribute ? inputEl.getAttribute("data-hn-fallback") : null;
+    inputEl.disabled = true;
+    errSlot.hidden = true;
+    HI.send(ID, "redirects", "PUT", { domain: rule.domain, gatewayIp: rule.gatewayIp, enabled: enabled }, { operator: true }).then(function (ans) {
+      if (s === mine) {
+        mine.data.redirects = ans;
+        mine.when.redirects = Date.now();
+        if (ans && ans.status === "unavailable") mine.err.redirects = ans.message || "unavailable";
+        else delete mine.err.redirects;
+        render(focusKey, fallbackKey);
+      }
+      HI.toast((enabled ? "Enabled " : "Paused ") + rule.domain, { kind: "ok" });
+    }, function (err) {
+      if (err && err.unauthorized) return;
+      inputEl.disabled = false;
+      inputEl.checked = !enabled;
+      if (hadFocus && (!document.activeElement || document.activeElement === document.body) && inputEl.isConnected) {
+        inputEl.focus({ preventScroll: true });
+      }
+      if (err && err.canceled) return;
+      errSlot.textContent = (err && err.message) || "Could not update redirect.";
+      errSlot.hidden = false;
+    });
+  }
+
+  function syncRedirectsNow(btn) {
+    if (!s || s.redirSyncing) return;
+    var mine = s;
+    var hadFocus = document.activeElement === btn;
+    var focusKey = hadFocus && btn.getAttribute ? btn.getAttribute("data-hn-focus") : null;
+    var fallbackKey = hadFocus && btn.getAttribute ? btn.getAttribute("data-hn-fallback") : null;
+    mine.redirSyncing = true;
+    mine.redirNote = "";
+    btn.disabled = true;
+    btn.textContent = "Syncing…";
+    HI.send(ID, "redirects/sync", "POST", {}, { operator: true }).then(function (ans) {
+      mine.redirSyncing = false;
+      if (s === mine) {
+        mine.data.redirects = ans;
+        mine.when.redirects = Date.now();
+        if (ans && (ans.status === "unavailable" || ans.adguardStatus !== "ok")) mine.err.redirects = ans.message || "unavailable";
+        else delete mine.err.redirects;
+        render(focusKey, fallbackKey);
+      }
+      if (!ans || ans.status === "unavailable" || ans.adguardStatus !== "ok") {
+        HI.toast("Redirects synced, but AdGuard could not be verified", { kind: "error" });
+      } else if (ans.adguardRewritesDisabled) {
+        HI.toast("Redirects saved, but AdGuard DNS rewrites are disabled", { kind: "info" });
+      } else if (ans.driftCount > 0) {
+        HI.toast("Sync finished with " + ans.driftCount + " item(s) still needing attention", { kind: "error" });
+      } else if (ans.pendingCount > 0) {
+        HI.toast("Redirects saved; waiting for gateway allowlist reload", { kind: "info" });
+      } else {
+        HI.toast("Redirects synced and verified", { kind: "ok" });
+      }
+    }, function (err) {
+      mine.redirSyncing = false;
+      if (err && err.unauthorized) return;
+      if (s === mine) {
+        if (!(err && err.canceled)) mine.redirNote = (err && err.message) || "Could not sync redirects.";
+        render(focusKey, fallbackKey);
+      }
+    });
+  }
+
+  function redirectsCard() {
+    var r = s.data.redirects;
+    if (!r) return card("ops-wide", "globe", "VPN redirects", [], [s.err.redirects ? muted("Could not load VPN redirects. Refresh to try again.") : skel()]);
+    var gws = Array.isArray(r.gateways) ? r.gateways : [];
+    var rules = Array.isArray(r.redirects) ? r.redirects : [];
+    var chips = [];
+    if (r.configured) {
+      chips.push(chip(r.activeCount + " active", r.activeCount > 0 ? "ok" : "", "Verified active redirects"));
+      if (r.pendingCount > 0) chips.push(chip(r.pendingCount + " pending", "warn", "Allowlist written; awaiting gateway reload"));
+      if (r.pausedCount > 0) chips.push(chip(r.pausedCount + " paused", "", "Paused redirects"));
+      if (r.driftCount > 0) chips.push(chip(r.driftCount + " attention", "warn", "Out of sync, conflict, or disabled rewrites"));
+      if (r.adguardStatus === "unavailable") chips.push(chip("AdGuard unavailable", "crit", r.message || "AdGuard Home unreachable"));
+    } else {
+      chips.push(chip("Not configured", "", "Configure in Admin → Plugins → Network"));
+    }
+
+    var headActions = [];
+    if (r.configured && r.driftCount > 0) {
+      var syncBtn = h("button", { class: "btn", type: "button", "data-hn-focus": "redir-sync", "data-hn-fallback": "redir-add", disabled: !!s.redirSyncing, text: s.redirSyncing ? "Syncing…" : "Sync now" });
+      syncBtn.addEventListener("click", function () { syncRedirectsNow(syncBtn); });
+      headActions.push(syncBtn);
+    }
+    if (r.configured) {
+      var addBtn = h("button", { class: "btn primary", type: "button", "data-hn-focus": "redir-add", text: "Add redirect" });
+      addBtn.addEventListener("click", function () { openAddRedirectDrawer(addBtn); });
+      headActions.push(addBtn);
+    }
+
+    var body = [];
+    if (!r.configured) {
+      body.push(h("div", { class: "hn-redir-empty" }, [
+        h("p", { class: "ops-muted", text: r.message || "Configure AdGuard Home and redirect gateways in Admin → Plugins → Network." }),
+        h("button", { class: "btn", type: "button", onclick: function () { HI.go("#/admin/plugins"); }, text: "Open Admin plugins" })
+      ]));
+    } else {
+      if (r.message && r.adguardStatus !== "ok") body.push(HI.notice("warn", r.message));
+      (Array.isArray(r.diagnostics) ? r.diagnostics : []).forEach(function (d) { body.push(HI.notice("warn", d)); });
+      if (s.redirNote) body.push(HI.notice("warn", s.redirNote));
+
+      // Gateway summary strip + optional filter segmented control when >1 gateway
+      body.push(h("div", { class: "hn-redir-gws" }, gws.map(function (g) {
+        var mapTone = g.mapStatus === "synced" ? "ok" : g.mapStatus === "drift" || g.mapStatus === "unavailable" || g.mapStatus === "pending" ? "warn" : "";
+        var mapLabel = g.mapStatus === "synced" ? "Allowlist reloaded" : g.mapStatus === "pending" ? "Reload pending" : g.mapStatus === "drift" ? "Allowlist drift" : g.mapStatus === "unavailable" ? "Allowlist unavailable" : "DNS only";
+        return h("div", { class: "hn-redir-gw" }, [
+          h("span", { class: "hn-redir-gw-name" }, [h("b", { text: g.name }), h("span", { class: "hn-redir-gw-ip", text: g.ip })]),
+          h("span", { class: "net-chips" }, [
+            chip(g.activeCount + " active", g.activeCount > 0 ? "ok" : ""),
+            chip(mapLabel, mapTone, g.mapError || "SNI proxy allowlist status")
+          ])
+        ]);
+      })));
+
+      if (gws.length > 1) {
+        var filterWrap = h("div", { class: "hn-redir-filter" }, [
+          h("div", { class: "seg", role: "group", "aria-label": "Filter by gateway" },
+            [{ ip: "", name: "All (" + rules.length + ")" }].concat(gws.map(function (g) { return { ip: g.ip, name: g.name }; })).map(function (opt) {
+              var active = (s.redirGateway || "") === opt.ip;
+              return h("button", {
+                class: "btn" + (active ? " active" : ""),
+                type: "button",
+                "data-hn-focus": "redir-gw:" + opt.ip,
+                "aria-pressed": active ? "true" : "false",
+                onclick: function () { s.redirGateway = opt.ip; render(); },
+                text: opt.name
+              });
+            }))
+        ]);
+        body.push(filterWrap);
+      }
+
+      var filtered = s.redirGateway ? rules.filter(function (x) { return x.gatewayIp === s.redirGateway; }) : rules;
+      if (!filtered.length) {
+        body.push(h("div", { class: "hn-redir-empty" }, [
+          muted(s.redirGateway ? "No domains routed through this gateway yet." : "No VPN redirects yet. Add a domain to route it through a configured VPN gateway.")
+        ]));
+      } else {
+        var groups = redirectGroups(filtered);
+        groups.forEach(function (grp) {
+          var gkey = "redir-grp-" + grp.name;
+          if (!(gkey in open)) open[gkey] = true;
+          var activeInGroup = grp.items.filter(function (x) { return x.status === "active"; }).length;
+          var driftInGroup = grp.items.filter(function (x) { return x.status === "drift" || x.status === "conflict"; }).length;
+          var gChips = [chip(activeInGroup + "/" + grp.items.length + " active", activeInGroup === grp.items.length ? "ok" : "")];
+          if (driftInGroup > 0) gChips.push(chip(driftInGroup + " attention", "warn"));
+          var rows = grp.items.map(function (rule) {
+            var rkey = rule.gatewayIp + "|" + rule.domain;
+            var errSlot = h("div", { class: "hn-redir-row-err", role: "alert", hidden: true });
+            var sw = h("input", {
+              type: "checkbox",
+              role: "switch",
+              class: "hn-redir-switch",
+              "data-hn-focus": "redir-sw:" + rkey,
+              "data-hn-fallback": "redir-add",
+              checked: !!rule.enabled,
+              "aria-label": (rule.enabled ? "Pause " : "Enable ") + rule.domain
+            });
+            sw.addEventListener("change", function () { toggleRedirect(rule, sw.checked, sw, errSlot); });
+            var swHit = h("label", { class: "hn-redir-switch-hit" }, [sw]);
+            var editBtn = h("button", {
+              class: "btn hn-redir-act",
+              type: "button",
+              "data-hn-focus": "redir-edit:" + rkey,
+              "data-hn-fallback": "redir-add",
+              "aria-label": "Edit redirect for " + rule.domain,
+              text: "Edit"
+            });
+            editBtn.addEventListener("click", function () { openEditRedirectDrawer(rule, editBtn); });
+            var rmBtn = h("button", {
+              class: "btn hn-redir-rm",
+              type: "button",
+              "data-hn-focus": "redir-rm:" + rkey,
+              "data-hn-fallback": "redir-add",
+              "aria-label": "Remove redirect for " + rule.domain,
+              text: "Remove"
+            });
+            rmBtn.addEventListener("click", function () { openDeleteRedirectDrawer(rule, rmBtn); });
+            var metaKids = [
+              h("span", { class: "hn-redir-target", text: rule.gatewayName + " · " + rule.gatewayIp }),
+              redirectStatusChip(rule)
+            ];
+            if (rule.driftReason) metaKids.push(h("span", { class: "hn-redir-reason", text: rule.driftReason }));
+            return h("div", { class: "hn-redir-row" + (!rule.enabled ? " is-paused" : "") }, [
+              h("div", { class: "hn-redir-main" }, [
+                h("span", { class: "hn-redir-domain", text: rule.domain, title: rule.domain }),
+                h("span", { class: "hn-redir-meta" }, metaKids)
+              ]),
+              h("div", { class: "hn-redir-ctrls" }, [swHit, editBtn, rmBtn]),
+              errSlot
+            ]);
+          });
+          body.push(details(gkey, "hn-redir-group", [
+            h("span", { class: "hn-redir-group-name", text: grp.name, title: grp.name }),
+            h("span", { class: "net-chips" }, gChips)
+          ], rows));
+        });
+      }
+    }
+
+    return h("section", { class: "ops-card ops-wide net-card hn-redir-card" }, [
+      h("div", { class: "net-speed-head hn-redir-head" }, [
+        h("h2", {}, [HI.iconNode("globe", "sm"), "VPN redirects", h("span", { class: "net-chips" }, chips)]),
+        headActions.length ? h("div", { class: "hn-redir-head-actions" }, headActions) : null
+      ]),
+      h("div", { class: "hn-redir-body" }, body)
+    ]);
+  }
+
   // ------------------------------------------------------------ routes
 
   // A route's target matches a catalog service by IPv4 address and port.
@@ -611,13 +1068,28 @@
     if (SPEED_VIEWS[mine.view]) loadSpeed();
     mine.loading = true;
     Promise.all(keys.map(function (key) {
-      return HI.get(ID, key, ctrl.signal).then(function (v) { mine.data[key] = v; mine.when[key] = Date.now(); delete mine.err[key]; },
-        function (e) { if (e && e.unauthorized) throw e; if (e && e.name === "AbortError" && !HI.visible()) return; mine.err[key] = (e && e.message) || "unavailable"; });
+      return HI.get(ID, key, ctrl.signal).then(function (v) {
+        mine.data[key] = v;
+        mine.when[key] = Date.now();
+        if (key === "redirects" && v && v.configured && v.status === "unavailable") {
+          mine.err[key] = v.message || "AdGuard Home unavailable";
+        } else {
+          delete mine.err[key];
+        }
+      }, function (e) { if (e && e.unauthorized) throw e; if (e && e.name === "AbortError" && !HI.visible()) return; mine.err[key] = (e && e.message) || "unavailable"; });
     })).catch(function () { }).then(function () {
       clearTimeout(timeout);
       mine.loading = false; mine.ctrl = null; mine.at = Date.now();
       if (s !== mine) return;
       render();
+      var failed = Object.keys(mine.err).length > 0;
+      if (failed && !mine.refreshFailed) {
+        mine.refreshFailed = true;
+        HI.toast("Network refresh failed", { kind: "error", persistent: true, owner: ID, sub: "Showing last loaded data.", action: { label: "Retry", fn: function () { load(); } } });
+      } else if (!failed && mine.refreshFailed) {
+        mine.refreshFailed = false;
+        if (HI.dismissToast) HI.dismissToast(ID);
+      }
       if (HI.visible()) mine.timer = setTimeout(load, REFRESH);
     });
   }
@@ -642,16 +1114,19 @@
     return h("span", { class: "pv-stamp" + (failed ? " stale" : ""), title: new Date(s.at).toLocaleString() + " · refreshes every minute" },
       [(failed ? "Some sources failed · " : "Updated ") + new Date(s.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })]);
   }
-  function render() {
+  function render(restoreFocus, restoreFallback) {
     if (!s) return;
     var main = [], v = s.view;
     if (v === "overview") {
       main = main.concat(vpnSection(false));
+      var redirBar = redirectsOverviewCard();
+      if (redirBar) main.push(redirBar);
       if (!report() || source("wan")) main.push(wanCard());
       main.push(qualityCard());
       main.push(routesCard(true));
     } else if (v === "vpn") {
       main = main.concat(vpnSection(true));
+      main.push(redirectsCard());
       main.push(qbitCard());
     } else if (v === "traffic") {
       main = trafficSection();
@@ -661,7 +1136,25 @@
       main.push(qbitCard());
       main.push(seedingCard());
     }
+    var activeEl = document.activeElement;
+    var inMain = activeEl && s.main && s.main.contains(activeEl) && activeEl.getAttribute;
+    var focusKey = inMain ? activeEl.getAttribute("data-hn-focus") : null;
+    var fallbackKey = inMain ? activeEl.getAttribute("data-hn-fallback") : null;
+    if (!focusKey && restoreFocus && (!activeEl || activeEl === document.body)) {
+      focusKey = restoreFocus;
+      fallbackKey = restoreFallback || null;
+    }
     s.main.replaceChildren.apply(s.main, main);
+    if (focusKey) {
+      var nodes = s.main.querySelectorAll("[data-hn-focus]"), match = null, fallback = null;
+      for (var fi = 0; fi < nodes.length; fi++) {
+        var k = nodes[fi].getAttribute("data-hn-focus");
+        if (k === focusKey) { match = nodes[fi]; break; }
+        if (fallbackKey && k === fallbackKey && !fallback) fallback = nodes[fi];
+      }
+      var target = match || fallback;
+      if (target) target.focus({ preventScroll: true });
+    }
     if (v === "overview" && s.ports) HI.ports(s.ports);
     var head = v === "overview" ? h("div") : HI.head(ID, v, stamp());
     s.head.replaceWith(head);
@@ -674,7 +1167,7 @@
       if (prev) { clearTimeout(prev.timer); clearTimeout(prev.speedTimer); if (prev.ctrl) prev.ctrl.abort(); if (prev.speedCtrl) prev.speedCtrl.abort(); }
       var view = VIEW_LOADS[ctx.view] ? ctx.view : "overview";
       // Answers carry over between this page's views; each view refreshes its own.
-      s = { view: view, data: prev ? prev.data : {}, err: {}, when: prev ? prev.when : {}, at: 0, timer: 0, speedTimer: 0, ctrl: null, speedCtrl: null, loading: false, starting: false, note: "" };
+      s = { view: view, data: prev ? prev.data : {}, err: {}, when: prev ? prev.when : {}, at: 0, timer: 0, speedTimer: 0, ctrl: null, speedCtrl: null, loading: false, starting: false, note: "", redirGateway: prev ? prev.redirGateway : "", redirSyncing: false, redirNote: "", refreshFailed: false };
       if (rootEl !== root) {
         if (rootEl) rootEl.removeEventListener("toggle", onToggle, true);
         rootEl = root;
@@ -696,6 +1189,7 @@
     hide: function () {
       if (!s) return;
       clearTimeout(s.timer); clearTimeout(s.speedTimer);
+      if (s.refreshFailed && HI.dismissToast) HI.dismissToast(ID);
       if (s.ctrl) s.ctrl.abort();
       if (s.speedCtrl) s.speedCtrl.abort();
       document.removeEventListener("visibilitychange", onVisible);

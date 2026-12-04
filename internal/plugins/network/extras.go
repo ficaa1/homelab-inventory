@@ -19,7 +19,7 @@ func speedAction() plugin.ActionSpec {
 	return plugin.ActionSpec{ID: "speedtest-run", Label: "Run speed test (uses network bandwidth)", Operator: true}
 }
 func (n *Network) configureExtra(c plugin.Config) error {
-	for _, key := range []string{"routes_url", "qbit_url", "speedtest_url", "speed_download_url", "speed_fallback_url"} {
+	for _, key := range []string{"routes_url", "qbit_url", "speedtest_url", "speed_download_url", "speed_fallback_url", "adguard_url"} {
 		v, _ := c[key].(string)
 		if v == "" {
 			continue
@@ -32,10 +32,16 @@ func (n *Network) configureExtra(c plugin.Config) error {
 	if v, ok := c["seed_hours"].(float64); ok && (v < 0 || v > 100000) {
 		return &plugin.FieldError{Key: "seed_hours", Message: "Use hours between 0 and 100000"}
 	}
+	rawGateways, _ := c["vpn_redirect_gateways"].(string)
+	gateways, err := parseRedirectGateways(rawGateways)
+	if err != nil {
+		return err
+	}
 	if n.speed != nil {
 		n.speed.Close()
 		n.speed = nil
 	}
+	n.redirectGateways = gateways
 	n.extra = c
 	return nil
 }

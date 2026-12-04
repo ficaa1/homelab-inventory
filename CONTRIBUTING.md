@@ -4,7 +4,7 @@ Use Go 1.25 or later. The project uses the standard library only and builds with
 
 ## Invariants
 
-- Preserve credential boundaries: API_TOKEN for dashboard/admin/MCP, AGENT_TOKEN only for inventory posts and release downloads, OPERATOR_TOKEN only for privileged offers and restart execution. Keep auth comparisons constant-time; configured tokens must differ and be at least 32 characters.
+- Preserve credential boundaries: API_TOKEN for dashboard/admin/MCP, AGENT_TOKEN only for inventory posts and release downloads, OPERATOR_TOKEN only for privileged offers, restart execution, and operator-gated plugin mutations (such as VPN redirect DNS/allowlist changes). Keep auth comparisons constant-time; configured tokens must differ and be at least 32 characters.
 - Treat inventory hostnames and metadata as untrusted. Keep API root storage names reserved in both run and software storage; only ACTIONS_HOST inventories may influence restarts, and container names need live exact Docker verification.
 - Agents require HTTPS beyond loopback unless the operator explicitly enables HTTP. Unauthenticated development must bind loopback.
 - Discover is read-only. Run external commands only through `internal/sysexec` with fixed, reviewed arguments and bounded output and time.
