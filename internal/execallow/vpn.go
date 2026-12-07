@@ -2,6 +2,7 @@ package execallow
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -120,17 +121,38 @@ func (w *wgOutput) String() string {
 	return strings.Join(w.rows, "\n")
 }
 
-// VPNCheckURL returns the shared server-configured endpoint for exit checks.
-func VPNCheckURL() (string, error) {
+var defaultVPNCheckURLs = []string{
+	"https://ipinfo.io/json",
+	"https://ipwho.is/",
+	"https://api.ipify.org",
+}
+
+// VPNCheckURLs returns the server-configured exit-check endpoint, or the
+// built-in fallback chain when VPN_CHECK_URL is unset.
+func VPNCheckURLs() ([]string, error) {
 	value := os.Getenv("VPN_CHECK_URL")
 	if value == "" {
-		value = "https://ipinfo.io/json"
+		return append([]string{}, defaultVPNCheckURLs...), nil
 	}
 	u, err := url.Parse(value)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || len(value) > 2048 || strings.ContainsAny(value, "\r\n") {
-		return "", fmt.Errorf("invalid VPN check URL")
+		return nil, fmt.Errorf("invalid VPN check URL")
 	}
-	return value, nil
+	return []string{value}, nil
+}
+func validExitBody(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if net.ParseIP(s) != nil {
+		return true
+	}
+	var d struct {
+		IP      string
+		Success *bool
+	}
+	return json.Unmarshal([]byte(s), &d) == nil && (d.Success == nil || *d.Success) && net.ParseIP(d.IP) != nil
 }
 func exitArgv(container, tool, target string) []string {
 	if tool == "wget" {
@@ -149,20 +171,42 @@ func missingCurl(res Result) bool {
 	return strings.Contains(text, "curl") && (strings.Contains(text, "executable file not found") || strings.Contains(text, "curl: not found") || strings.Contains(text, "curl: no such file") || strings.Contains(text, `exec: "curl": stat`) && strings.Contains(text, "no such file"))
 }
 func (r *Runner) runProbe(ctx context.Context, command string, args map[string]string) Result {
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	timeout := 8 * time.Second
+	if command == "vpn-exit-check" {
+		timeout = 16 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var res Result
 	switch command {
 	case "vpn-wg-dump":
 		res = r.runCaptured(ctx, buildArgv(command, args), true)
 	case "vpn-exit-check":
-		target, err := VPNCheckURL()
+		targets, err := VPNCheckURLs()
 		if err != nil {
 			return Result{Command: command, ExitCode: -1, Error: err.Error()}
 		}
-		res = r.runCaptured(ctx, exitArgv(args["container"], "curl", target), false)
-		if missingCurl(res) {
-			res = r.runCaptured(ctx, exitArgv(args["container"], "wget", target), false)
+		useWget := false
+		for i, target := range targets {
+			if ctx.Err() != nil {
+				break
+			}
+			tool := "curl"
+			if useWget {
+				tool = "wget"
+			}
+			res = r.runCaptured(ctx, exitArgv(args["container"], tool, target), false)
+			if !useWget && missingCurl(res) {
+				useWget = true
+				res = r.runCaptured(ctx, exitArgv(args["container"], "wget", target), false)
+			}
+			if res.ExitCode == 0 && res.Error == "" && (len(targets) == 1 || validExitBody(res.Stdout)) {
+				break
+			}
+			if i == len(targets)-1 && len(targets) > 1 && res.ExitCode == 0 && res.Error == "" && !validExitBody(res.Stdout) {
+				res.ExitCode = -1
+				res.Error = "container probe failed"
+			}
 		}
 	default:
 		res = r.runCaptured(ctx, buildArgv(command, args), false)

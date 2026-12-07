@@ -98,6 +98,85 @@ printf '192.0.2.21'
 		})
 	}
 }
+func TestVPNExitDefaultFallbackChain(t *testing.T) {
+	t.Setenv("VPN_CHECK_URL", "")
+	urls, err := VPNCheckURLs()
+	if err != nil || len(urls) != 3 {
+		t.Fatalf("default URLs=%v err=%v", urls, err)
+	}
+	t.Run("falls back to ipwho.is on primary HTTP error", func(t *testing.T) {
+		log := filepath.Join(t.TempDir(), "calls")
+		script := exactInspect + `[ "$1" = exec ] && [ "$2" = gateway ] || exit 2
+printf '%s %s\n' "$3" "$7" >> '` + log + `'
+if [ "$7" = "https://ipinfo.io/json" ]; then
+  exit 22
+fi
+if [ "$7" = "https://ipwho.is/" ]; then
+  printf '{"ip":"192.0.2.20","success":true,"country":"Example","country_code":"ZZ","city":"Testville","connection":{"org":"Example Net"}}'
+  exit 0
+fi
+exit 2
+`
+		res := vpnRunner(t, script).Run(context.Background(), "vpn-exit-check", map[string]string{"container": "gateway"})
+		if res.ExitCode != 0 || !strings.Contains(res.Stdout, `"country_code":"ZZ"`) {
+			t.Fatalf("fallback to ipwho.is failed: %+v", res)
+		}
+		raw, _ := os.ReadFile(log)
+		if got := strings.TrimSpace(string(raw)); got != "curl https://ipinfo.io/json\ncurl https://ipwho.is/" {
+			t.Fatalf("calls=%q", got)
+		}
+	})
+	t.Run("falls back to ipify when ipwho.is reports success false", func(t *testing.T) {
+		log := filepath.Join(t.TempDir(), "calls")
+		script := exactInspect + `[ "$1" = exec ] && [ "$2" = gateway ] || exit 2
+printf '%s %s\n' "$3" "$7" >> '` + log + `'
+case "$7" in
+  "https://ipinfo.io/json") exit 22 ;;
+  "https://ipwho.is/") printf '{"ip":"192.0.2.20","success":false,"message":"limit"}'; exit 0 ;;
+  "https://api.ipify.org") printf '192.0.2.20'; exit 0 ;;
+esac
+exit 2
+`
+		res := vpnRunner(t, script).Run(context.Background(), "vpn-exit-check", map[string]string{"container": "gateway"})
+		if res.ExitCode != 0 || res.Stdout != "192.0.2.20" {
+			t.Fatalf("fallback to ipify failed: %+v", res)
+		}
+		raw, _ := os.ReadFile(log)
+		if got := strings.TrimSpace(string(raw)); got != "curl https://ipinfo.io/json\ncurl https://ipwho.is/\ncurl https://api.ipify.org" {
+			t.Fatalf("calls=%q", got)
+		}
+	})
+	t.Run("stops after primary succeeds and reuses wget when curl missing", func(t *testing.T) {
+		log := filepath.Join(t.TempDir(), "calls")
+		script := exactInspect + `[ "$1" = exec ] && [ "$2" = gateway ] || exit 2
+printf '%s %s\n' "$3" "$7" >> '` + log + `'
+if [ "$3" = curl ]; then
+  exit 127
+fi
+if [ "$7" = "https://ipinfo.io/json" ]; then
+  exit 1
+fi
+printf '192.0.2.21'
+`
+		res := vpnRunner(t, script).Run(context.Background(), "vpn-exit-check", map[string]string{"container": "gateway"})
+		if res.ExitCode != 0 || res.Stdout != "192.0.2.21" {
+			t.Fatalf("wget fallback failed: %+v", res)
+		}
+		raw, _ := os.ReadFile(log)
+		if got := strings.TrimSpace(string(raw)); got != "curl https://ipinfo.io/json\nwget https://ipinfo.io/json\nwget https://ipwho.is/" {
+			t.Fatalf("calls=%q", got)
+		}
+	})
+	t.Run("rejects when all endpoints return invalid bodies", func(t *testing.T) {
+		script := exactInspect + `[ "$1" = exec ] && [ "$2" = gateway ] || exit 2
+printf '{"success":false}'
+`
+		res := vpnRunner(t, script).Run(context.Background(), "vpn-exit-check", map[string]string{"container": "gateway"})
+		if res.ExitCode == 0 || res.Stdout != "" {
+			t.Fatalf("accepted invalid fallback body: %+v", res)
+		}
+	})
+}
 func TestVPNLiveExactNameAndNarrowInspect(t *testing.T) {
 	r := vpnRunner(t, `printf '/different\n'`)
 	if r.Run(context.Background(), "vpn-wg-dump", map[string]string{"container": "gateway"}).ExitCode == 0 {

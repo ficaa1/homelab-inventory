@@ -19,10 +19,22 @@ var directHTTP = &http.Client{
 }
 
 func directCheck(ctx context.Context) error {
-	target, err := execallow.VPNCheckURL()
+	targets, err := execallow.VPNCheckURLs()
 	if err != nil {
 		return err
 	}
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := directCheckURL(ctx, target); err == nil {
+			return nil
+		}
+	}
+	return errors.New("direct VPN check failed")
+}
+
+func directCheckURL(ctx context.Context, target string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return errors.New("direct VPN check unavailable")

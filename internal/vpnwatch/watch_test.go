@@ -253,5 +253,79 @@ func TestExitFailureConfirmationAndCadence(t *testing.T) {
 	if w.gateways["vpn"].failures != 0 || w.gateways["vpn"].exitOK {
 		t.Fatal("reconnect retained old exit evidence")
 	}
+}
 
+func TestMidReconnectInventoryDoesNotTriggerFalseCutoff(t *testing.T) {
+	start := time.Date(2026, 12, 7, 17, 10, 48, 0, time.UTC)
+	gwStarted := start.Add(time.Second)
+	collected := start.Add(5 * time.Second)
+	oldDepStarted := start.Add(-3 * time.Hour)
+	newDepStarted := start.Add(14 * time.Second)
+	now := start.Add(16 * time.Second)
+	attachedFalse := false
+	inv := &inventory.Inventory{
+		CollectedAt: collected,
+		VPNs: []inventory.VPN{{
+			Container: "vpn",
+			State:     "running",
+			Dependents: []inventory.VPNDependent{{
+				Name:      "proxy",
+				State:     "running",
+				StartedAt: &oldDepStarted,
+				Attached:  &attachedFalse,
+			}},
+		}},
+	}
+	inv.Host.Hostname = "host-a"
+	ip := "192.0.2.20"
+	h := now.Add(-10 * time.Second)
+	depStarted := newDepStarted
+	opts := Options{
+		Now:    func() time.Time { return now },
+		Runner: &execallow.Runner{Inventory: func() (*inventory.Inventory, error) { return inv, nil }},
+		WG:     func(context.Context, string) (vpnprobe.Facts, error) { return vpnprobe.Facts{LatestHandshake: &h}, nil },
+		Exit:   func(context.Context, string) (vpnprobe.Facts, error) { return vpnprobe.Facts{ExitIP: &ip}, nil },
+		Inspect: func(_ context.Context, name string) (vpnprobe.Container, error) {
+			if name == "vpn" {
+				return vpnprobe.Container{Name: "vpn", State: "running", StartedAt: gwStarted}, nil
+			}
+			return vpnprobe.Container{Name: "proxy", State: "running", StartedAt: depStarted}, nil
+		},
+	}
+	w, err := Open(t.TempDir(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Check(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if snap := w.Snapshot("vpn"); snap.Status != "ok" || len(snap.Dependents) != 1 || snap.Dependents[0].Attached == nil || !*snap.Dependents[0].Attached {
+		t.Fatalf("restarted dependent falsely marked cutoff: %+v", snap)
+	}
+	// Reconnected stamps verifiedAt at completion time (now > e.At) so even when
+	// Docker inspect is unavailable, an inventory collected mid-reconnect is ignored.
+	w.Reconnected(actions.Entry{Target: "vpn", Result: "ok", At: start})
+	w.opts.Inspect = func(context.Context, string) (vpnprobe.Container, error) {
+		return vpnprobe.Container{}, errors.New("inspect unavailable")
+	}
+	now = now.Add(time.Minute)
+	h = now.Add(-10 * time.Second)
+	if err := w.Check(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if snap := w.Snapshot("vpn"); snap.Status != "ok" {
+		t.Fatalf("mid-reconnect inventory overrode verifiedAt: %+v", snap)
+	}
+	// A dependent that has NOT restarted since a newer inventory's attached=false stays cutoff.
+	inv.CollectedAt = now.Add(time.Minute)
+	inv.VPNs[0].Dependents[0].StartedAt = &newDepStarted
+	now = now.Add(2 * time.Minute)
+	h = now.Add(-10 * time.Second)
+	w.opts.Inspect = opts.Inspect
+	if err := w.Check(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if snap := w.Snapshot("vpn"); snap.Status != "cutoff" {
+		t.Fatalf("real namespace mismatch was masked: %+v", snap)
+	}
 }

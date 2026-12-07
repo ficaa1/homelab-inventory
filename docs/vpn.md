@@ -29,11 +29,14 @@ WireGuard handshake/counters, and check the exit address from inside the gateway
 WireGuard keys are discarded before command output is retained. Commands have
 bounded time and output; no shell or arbitrary browser-supplied URL is accepted.
 
-The exit check uses `curl`, falling back to `wget` when curl is absent. The
-server-side `VPN_CHECK_URL` defaults to `https://ipinfo.io/json`. Set it to an
-HTTP(S) endpoint returning a plain IP address or JSON with `ip` and optional
-`country`, `city`, `org`. Each exit check makes one request from inside the
-tunnel. The selected provider sees the VPN exit IP and request; use your own endpoint if that matters. A tunnel
+The exit check uses `curl`, falling back to `wget` when curl is absent. When
+`VPN_CHECK_URL` is unset, it tries `https://ipinfo.io/json` and falls back to
+`https://ipwho.is/` and `https://api.ipify.org` if an endpoint fails or
+rate-limits the exit IP. Set `VPN_CHECK_URL` to a single HTTP(S) endpoint
+returning a plain IP address or JSON with `ip` and optional `country` (or
+`country_code`), `city`, `org` (or `connection.org`) to bypass the built-in
+fallbacks. The selected provider sees the VPN exit IP and request; use your own
+endpoint if that matters. A tunnel
 **server** container normally shows its host's public address as its exit; this
 is expected, since its outbound traffic does not use a remote VPN exit.
 **The dashboard page makes no external requests** for VPN data.
@@ -131,8 +134,9 @@ failure reports respect notification on/off and mute settings, but bypass the
 alert severity floor because they report an action outcome. Disabling actions
 or automatic recovery stops future automatic attempts.
 
-Immediately before each automatic reconnect, the API makes one direct request
-to the same `VPN_CHECK_URL` from the dashboard process, outside the tunnel. This
+Immediately before each automatic reconnect, the API makes a direct request
+to the configured `VPN_CHECK_URL` (or the same built-in fallback chain when
+unset) from the dashboard process, outside the tunnel. This
 request has a five-second timeout and a bounded body. If it also fails, recovery
 is skipped with the reason “internet unreachable from the dashboard host;
 automatic reconnect skipped”. The cooldown is not consumed, and no skip

@@ -31,7 +31,15 @@ func TestExitFormats(t *testing.T) {
 			t.Fatal("exit parse failed")
 		}
 	}
-	for _, raw := range []string{"", `{"ip":"not-an-ip"}`, "<html>error</html>"} {
+	f, err := parseExit(`{"ip":"192.0.2.20","success":true,"country":"Exampleland","country_code":"ZZ","city":"Example City","connection":{"org":"Example Org","isp":"Example ISP"}}`)
+	if err != nil || f.ExitIP == nil || *f.ExitIP != "192.0.2.20" || f.Country == nil || *f.Country != "ZZ" || f.City == nil || *f.City != "Example City" || f.Org == nil || *f.Org != "Example Org" {
+		t.Fatalf("ipwho.is exit parse failed: %+v err=%v", f, err)
+	}
+	f, err = parseExit(`{"ip":"192.0.2.20","success":true,"country_code":"ZZ","connection":{"isp":"Example ISP"}}`)
+	if err != nil || f.Org == nil || *f.Org != "Example ISP" {
+		t.Fatalf("isp fallback failed: %+v err=%v", f, err)
+	}
+	for _, raw := range []string{"", `{"ip":"not-an-ip"}`, `{"ip":"192.0.2.20","success":false}`, "<html>error</html>"} {
 		if _, err := parseExit(raw); err == nil {
 			t.Fatal("accepted invalid exit")
 		}

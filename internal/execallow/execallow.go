@@ -91,8 +91,12 @@ var allowed = map[string]command{
 // run, 0 = success, >0 = ran but exited non-zero).
 func (r *Runner) Run(ctx context.Context, command string, args map[string]string) Result {
 	if isProbe(command) {
+		timeout := 10 * time.Second
+		if command == "vpn-exit-check" {
+			timeout = 18 * time.Second
+		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 	if err := r.Validate(command, args); err != nil {

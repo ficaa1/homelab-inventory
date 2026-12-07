@@ -126,19 +126,41 @@ func parseWGDump(raw string) (Facts, error) {
 	return f, nil
 }
 func parseExit(raw string) (Facts, error) {
-	var d struct{ IP, Country, City, Org string }
 	if ip := net.ParseIP(strings.TrimSpace(raw)); ip != nil {
 		value := ip.String()
 		return Facts{ExitIP: &value}, nil
 	}
-	if json.Unmarshal([]byte(raw), &d) != nil || net.ParseIP(d.IP) == nil {
+	var d struct {
+		IP          string
+		Success     *bool
+		Country     string
+		CountryCode string `json:"country_code"`
+		City        string
+		Org         string
+		Connection  struct {
+			Org string
+			ISP string
+		}
+	}
+	if json.Unmarshal([]byte(raw), &d) != nil || (d.Success != nil && !*d.Success) || net.ParseIP(d.IP) == nil {
 		return Facts{}, errors.New("invalid VPN exit")
+	}
+	country := d.Country
+	if d.CountryCode != "" {
+		country = d.CountryCode
+	}
+	org := d.Org
+	if org == "" {
+		org = d.Connection.Org
+	}
+	if org == "" {
+		org = d.Connection.ISP
 	}
 	f := Facts{}
 	for _, field := range []struct {
 		src string
 		dst **string
-	}{{d.IP, &f.ExitIP}, {d.Country, &f.Country}, {d.City, &f.City}, {d.Org, &f.Org}} {
+	}{{d.IP, &f.ExitIP}, {country, &f.Country}, {d.City, &f.City}, {org, &f.Org}} {
 		if field.src != "" {
 			s := redact.Text(field.src)
 			if len(s) > 256 {

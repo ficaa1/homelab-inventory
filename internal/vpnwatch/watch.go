@@ -399,6 +399,10 @@ func (w *Watch) probe(ctx context.Context, panel bool, now time.Time, inv *inven
 							g.snap.Dependents[i].Attached = nil
 						}
 						if c.State == "running" && !c.StartedAt.IsZero() && !g.startedAt.IsZero() {
+							// An older inventory's attached=false describes the previous process instance.
+							if (d.StartedAt != nil && c.StartedAt.After(*d.StartedAt)) || (!inv.CollectedAt.IsZero() && c.StartedAt.After(inv.CollectedAt)) {
+								cut = false
+							}
 							cut = cut || c.StartedAt.Before(g.startedAt)
 							a := !cut
 							g.snap.Dependents[i].Attached = &a
@@ -542,9 +546,12 @@ func (w *Watch) autofix(ctx context.Context, container string, now time.Time) er
 }
 
 // resetObservations invalidates any in-flight copy and bypasses probe caches.
-func (g *gateway) resetObservations(e actions.Entry) {
+func (g *gateway) resetObservations(e actions.Entry, now time.Time) {
 	if e.Result == "ok" {
 		g.verifiedAt = e.At
+		if now.After(g.verifiedAt) {
+			g.verifiedAt = now
+		}
 	}
 	g.lastWG, g.lastExit, g.lastInspect = time.Time{}, time.Time{}, time.Time{}
 	g.failures, g.exitOK = 0, false
@@ -560,6 +567,6 @@ func (w *Watch) Reconnected(e actions.Entry) {
 	if !ok {
 		return
 	}
-	g.resetObservations(e)
+	g.resetObservations(e, w.opts.Now().UTC())
 	w.gateways[e.Target] = g
 }
