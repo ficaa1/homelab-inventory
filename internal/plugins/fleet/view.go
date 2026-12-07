@@ -69,16 +69,16 @@ func (p *Fleet) View(ctx context.Context, name string, params url.Values) (plugi
 		}
 	case "skill":
 		v.Title = "Skill"
-		id := params.Get("id")
+		id, path := params.Get("id"), params.Get("path")
 		filters := skillFilters{source: params.Get("source"), origin: params.Get("origin")}
-		if len(params["id"]) != 1 || !skillID.MatchString(id) || !filters.validSource(params) {
+		if len(params["id"]) != 1 || !skillID.MatchString(id) || !filters.validSource(params) || len(params["path"]) > 1 || params.Has("path") && !skillFile(path) {
 			v.Blocks = []plugin.Block{notice("info", "Open a skill from Skills.")}
 			break
 		}
 		var data skillsResponse
 		err = p.get(ctx, filters.path(), p.readToken, &data)
-		if err == nil {
-			p.skillDetail(&v, data, id)
+		if err == nil && p.skillDetail(&v, data, id) {
+			p.skillFiles(ctx, &v, id, path, filters)
 		}
 	case "trials":
 		v.Title = "Trials"

@@ -202,7 +202,9 @@ Missing target inventory returns 503. Execution with a disabled manager returns
 200 for `result:"ok"`, 500 for `failed`/`partial`. Other validation failures return
 400. Inspect [restart limitations](restarts.md) before enabling the Docker socket.
 
-The dashboard prompts for the operator token and keeps it only in sessionStorage
+A browser signed in with Google, OIDC or a passkey sends these requests with its
+session and is never asked for the operator token. With token sign-in, the
+dashboard prompts for the operator token and keeps it only in sessionStorage
 under `homelab-inventory.operator-token`. A 403 clears it. Offer 403s show
 “Promotion is disabled — set OPERATOR_TOKEN or use the signer CLI”; restart
 403/404/503 responses disable controls for that page session.

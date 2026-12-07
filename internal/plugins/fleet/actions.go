@@ -37,16 +37,31 @@ func choice(key, label string, options ...plugin.Option) plugin.Field {
 func action(id, label string, destructive bool, fields ...plugin.Field) plugin.ActionSpec {
 	return plugin.ActionSpec{ID: id, Label: label, Operator: true, Result: "toast", Destructive: destructive, Fields: fields}
 }
+func hidden(key, label string) plugin.Field {
+	f := field(key, label, plugin.Text)
+	f.Hidden = true
+	return f
+}
 func fleetActions() []plugin.ActionSpec {
 	source := field("source", "Source", plugin.Text)
+	link := field("url", "Link", plugin.URL)
+	link.Placeholder = "https://github.com/owner/repo"
+	link.Help = "A repository, a folder of skills in one, or a single skill's folder or SKILL.md."
+	// Previewing clones the link on the hub and changes nothing, so it
+	// returns a view and may take longer than a decision.
+	preview := action("preview_source", "Add trial source", false, link)
+	preview.Result, preview.Submit, preview.TimeoutSeconds = "view", "Preview", 20
+	edit := action("edit_skill_file", "Edit file", false, hidden("skill", "Skill"), hidden("path", "File"), hidden("sha256", "File version"),
+		field("content", "Content", plugin.Textarea))
+	edit.Submit = "Save"
 	return []plugin.ActionSpec{
-		action("add_trial_source", "Add trial source", false, field("name", "Source name", plugin.Text), field("url", "Repository URL", plugin.Text),
-			plugin.Field{Key: "glob", Label: "Glob", Type: plugin.Text, Help: "Enter a glob or a manifest path."},
-			plugin.Field{Key: "manifest", Label: "Manifest path", Type: plugin.Text},
-			plugin.Field{Key: "include", Label: "Skills to include", Type: plugin.Text, Help: "Comma-separated skill names. Leave empty for all skills."},
+		preview,
+		action("add_trial_source", "Start trial", false, field("url", "Link", plugin.URL),
+			plugin.Field{Key: "name", Label: "Source name", Type: plugin.Text, Help: "Leave empty to name it after the skill or repository."},
 			plugin.Field{Key: "hosts", Label: "Hosts", Type: plugin.Text, Help: "Comma-separated host names. Leave empty for every host."},
 			plugin.Field{Key: "model_invoked", Label: "Make skills model-invoked", Type: plugin.Bool}),
 		action("set_skill_mode", "Set skill mode", false, field("skill", "Skill", plugin.Text), choice("mode", "Mode", plugin.Option{Value: "model", Label: modes["model"]}, plugin.Option{Value: "user", Label: modes["user"]}, plugin.Option{Value: "exclude", Label: modes["exclude"]})),
+		edit,
 		action("end_trial", "End trial", true, source, choice("undecided", "Undecided skills", plugin.Option{Value: "user", Label: "User-only"}, plugin.Option{Value: "exclude", Label: "Excluded"}, plugin.Option{Value: "suggestion", Label: "Each skill's suggestion"})),
 		action("remove_source", "Remove source", true, source),
 		action("force_file", "Overwrite file", true, field("host", "Host", plugin.Text), field("item", "Item", plugin.Text), field("live_sha256", "Current file hash", plugin.Text)),
@@ -92,30 +107,51 @@ func csv(s string) []string {
 	return values
 }
 func badField(key, message string) error { return &plugin.FieldError{Key: key, Message: message} }
+
+// The hub edits files up to 100 KiB.
+const maxEdit = 100 << 10
+
+var fileHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// skillFile accepts a relative path inside a skill, as the hub lists them.
+func skillFile(s string) bool {
+	return s != "" && len(s) <= 512 && filepath.IsLocal(s) && !strings.ContainsAny(s, "\\\x00")
+}
+
+// sourceLink keeps the parts of a pasted link the hub resolves. Links copied
+// from GitHub often carry ?tab=… or #readme, which select nothing.
+func sourceLink(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" {
+		return "", badField("url", "Use an https:// link without a user name or password.")
+	}
+	u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = "", false, "", ""
+	link := u.String()
+	if len(link) > 512 {
+		return "", badField("url", "Use a link of up to 512 characters.")
+	}
+	return link, nil
+}
 func actionParams(id string, in plugin.Config) (plugin.Config, error) {
 	params := maps.Clone(in)
 	get := func(k string) string { v, _ := params[k].(string); return v }
 	switch id {
-	case "add_trial_source":
-		if !sourceID.MatchString(get("name")) {
+	case "preview_source", "add_trial_source":
+		link, err := sourceLink(get("url"))
+		if err != nil {
+			return nil, err
+		}
+		params["url"] = link
+		if id == "preview_source" {
+			break
+		}
+		if name := strings.TrimSpace(get("name")); name == "" {
+			delete(params, "name")
+		} else if !sourceID.MatchString(name) {
 			return nil, badField("name", "Use 1–64 lowercase letters, digits, dots, underscores or hyphens. Start with a letter or digit.")
-		}
-		u, err := url.Parse(get("url"))
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
-			return nil, badField("url", "Use a URL that starts with https:// and contains no credentials.")
-		}
-		glob, manifest := strings.TrimSpace(get("glob")), strings.TrimSpace(get("manifest"))
-		if (glob == "") == (manifest == "") {
-			return nil, badField("glob", "Enter exactly one glob or manifest path.")
-		}
-		if glob != "" {
-			params["glob"] = glob
-			delete(params, "manifest")
 		} else {
-			params["manifest"] = manifest
-			delete(params, "glob")
+			params["name"] = name
 		}
-		params["include"] = csv(get("include"))
 		hosts := csv(get("hosts"))
 		for _, h := range hosts {
 			if !hostID.MatchString(h) {
@@ -128,6 +164,13 @@ func actionParams(id string, in plugin.Config) (plugin.Config, error) {
 		}
 		if _, ok := params["model_invoked"]; !ok {
 			params["model_invoked"] = false
+		}
+	case "edit_skill_file":
+		if !skillID.MatchString(get("skill")) || !skillFile(get("path")) || !fileHash.MatchString(get("sha256")) {
+			return nil, errors.New("Open the file again from its skill, then edit it.")
+		}
+		if len(get("content")) > maxEdit {
+			return nil, badField("content", "Keep the file under 100 KiB.")
 		}
 	case "end_trial", "remove_source":
 		if !sourceID.MatchString(get("source")) {
@@ -263,6 +306,9 @@ func (p *Fleet) Action(ctx context.Context, id string, in plugin.Config) (plugin
 	if err != nil {
 		return v, err
 	}
+	if id == "preview_source" {
+		return p.previewSource(ctx, params["url"].(string))
+	}
 	var accountLabel string
 	if id == "proxy_reauth_start" {
 		account := params["account"].(string)
@@ -275,11 +321,15 @@ func (p *Fleet) Action(ctx context.Context, id string, in plugin.Config) (plugin
 		}
 		accountLabel = p.word(d.Account.Label)
 	}
-	payload, err := json.Marshal(map[string]any{"params": params})
-	if err != nil {
+	// No HTML escaping: it would grow a file edit full of angle brackets past
+	// the hub's request limit.
+	var payload bytes.Buffer
+	enc := json.NewEncoder(&payload)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(map[string]any{"params": params}); err != nil {
 		return v, errResponse
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base+"/v1/actions/"+id, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base+"/v1/actions/"+id, &payload)
 	if err != nil {
 		return v, errResponse
 	}

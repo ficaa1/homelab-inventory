@@ -280,7 +280,7 @@ func (p *Fleet) trials(data trialsResponse) []plugin.Block {
 }
 
 func (p *Fleet) sourceActions(v *plugin.View, data skillsResponse, filters skillFilters) {
-	p.offer(v, "add_trial_source", "", "Add a trial source? The selected hosts install its skills at their next sync.", nil, nil)
+	p.offer(v, "preview_source", "", "Fleet shows the link's skills first. Nothing is installed until you start the trial.", nil, nil)
 	for _, s := range data.Sources {
 		if s.Removable && filters.source == s.Name && sourceID.MatchString(s.Name) {
 			p.offer(v, "remove_source", "Remove source "+s.Name, "Remove "+s.Name+"? Its skills are uninstalled on every host at their next sync. Hand-edited copies stay and are reported.", plugin.Config{"source": s.Name}, nil)
@@ -308,7 +308,7 @@ func (p *Fleet) trialActions(v *plugin.View, data trialsResponse) {
 	}
 }
 
-func (p *Fleet) skillDetail(v *plugin.View, data skillsResponse, id string) {
+func (p *Fleet) skillDetail(v *plugin.View, data skillsResponse, id string) bool {
 	for _, s := range data.Skills {
 		if s.ID != id {
 			continue
@@ -365,11 +365,12 @@ func (p *Fleet) skillDetail(v *plugin.View, data skillsResponse, id string) {
 			}
 			p.offer(v, "set_skill_mode", "", "Change the mode for "+p.clean(s.Name, 120)+"? Hosts apply the new mode at their next sync.", plugin.Config{"skill": id}, defaults)
 		}
-		return
+		return true
 	}
 	message := "This skill was not found."
 	if data.Truncated {
 		message = "This skill was not among the first 2000 skills returned by the hub."
 	}
 	v.Blocks = []plugin.Block{notice("info", message)}
+	return false
 }

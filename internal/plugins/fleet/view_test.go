@@ -31,7 +31,7 @@ func assertText(t *testing.T, v any, parts ...string) {
 func TestManifestAndViews(t *testing.T) {
 	h := fixtureHub(t)
 	m := h.Manifest()
-	if m.ID != "fleet" || m.Version != "1" || m.Name != "Fleet" || m.Tab.Icon != "grid" || len(m.Actions) != 12 {
+	if m.ID != "fleet" || m.Version != "1" || m.Name != "Fleet" || m.Tab.Icon != "grid" || len(m.Actions) != 14 {
 		t.Fatal(m)
 	}
 	var names []string
@@ -409,6 +409,10 @@ func TestSkillDetailKeepsSourceFilterAndMatchesFullID(t *testing.T) {
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			h := newHub(t, false, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/skill-files" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
 				if r.URL.Path != "/v1/skills" || r.URL.RawQuery != tc.key+"="+tc.value {
 					t.Error("expected the filtered skills request")
 				}

@@ -93,7 +93,9 @@ Subject equal to the plugin ID. A successful poll restores normal alerts.
 
 A View has Title, UpdatedAt, RefreshSeconds and Blocks. JSON uses snake_case.
 The core validates the complete response before serving it and caps it at 1 MiB.
-Text is plain text: strings containing angle brackets are rejected. Plugins
+Text is plain text: strings containing angle brackets are rejected. The two
+exceptions are file contents, which the dashboard only ever sets as text: the
+text of a `code` block and the default of a `textarea` action field. Plugins
 cannot send HTML, JavaScript, custom styles or executable dashboard components.
 
 ```json
@@ -124,6 +126,7 @@ is the union of these types:
 | `posters` | title, empty; `items`: title, subtitle, image, badge, progress, link |
 | `chart` | title, unit, empty; series: name, tone, points |
 | `notice` | tone, text |
+| `code` | title, text (shown verbatim in a monospaced block; empty text reads "Empty file") |
 | `section` | title, blocks |
 
 There are at most 50 blocks total, 500 items or rows per block, and two block
@@ -186,6 +189,16 @@ values, including presets, to `POST /plugins/{id}/actions/{action}` with
 `{"confirmed":true,"values":{...}}`. Presets describe the UI. Validate object
 permissions and preconditions again in the plugin or upstream service.
 
+Action fields also accept `textarea` (`plugin.Textarea`), a multi-line editor
+for text such as a file. Its default may contain angle brackets, and it can't be
+preset. The editor keeps an unsent edit if the sheet is dismissed, until the
+page reloads, keyed to the action's presets, so put the file's version in a
+preset. `Hidden: true` keeps a preset, such as that version hash, out of the
+sheet; every view that offers the action must preset it. Settings can't use
+either. `Submit` labels the sheet's button (up to 40 characters) when it should
+differ from `Label`, such as "Preview" for an action that only shows a review.
+Action requests may be up to 256 KiB; other plugin requests up to 64 KiB.
+
 Leave `Result` empty or use `"view"` to display the returned view, including any
 review required before a second action. Use `"toast"` for a short acknowledgement.
 The dashboard shows its title and first notice, then refreshes the original view.
@@ -199,7 +212,8 @@ Local profile feedback may use normal administrator authentication and CSRF. Cor
 serializes each action with plugin lifecycle operations, validates the returned view
 and never retries.
 Most actions have a ten-second deadline. A compiled `TimeoutSeconds` may extend
-that to at most 360 seconds for the guarded shrink sidecar.
+that to at most 360 seconds, as the guarded shrink sidecar and Fleet's link
+preview do.
 
 Keep upstream method/path mappings fixed in code. Use `WithoutRedirects` for
 fixed-endpoint actions so 307/308 responses cannot replay a privileged body to

@@ -18,6 +18,9 @@ const (
 	Number FieldType = "number"
 	Bool   FieldType = "bool"
 	Select FieldType = "select"
+	// Textarea is multi-line text for action fields, such as a file to edit.
+	// Its default may contain angle brackets; the dashboard sets it as a value.
+	Textarea FieldType = "textarea"
 )
 
 type Field struct {
@@ -30,6 +33,9 @@ type Field struct {
 	Placeholder string    `json:"placeholder,omitempty"`
 	Options     []Option  `json:"options,omitempty"`
 	Group       string    `json:"group,omitempty"`
+	// Hidden keeps a preset action value, such as a version hash, out of the
+	// confirmation sheet. Every view that offers the action must preset it.
+	Hidden bool `json:"hidden,omitempty"`
 }
 type Option struct {
 	Value string `json:"value"`

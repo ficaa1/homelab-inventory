@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -120,12 +121,25 @@ func (s *server) handlePlugins(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.plugins.List())
 }
 func pluginBody(w http.ResponseWriter, r *http.Request, v any, optional bool) bool {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	return pluginBodyUpTo(w, r, v, optional, 64<<10)
+}
+
+// Action bodies can carry a file being edited, up to the 100 KiB a textarea
+// sends after JSON escaping.
+const maxPluginActionBody = 256 << 10
+
+func pluginBodyUpTo(w http.ResponseWriter, r *http.Request, v any, optional bool, limit int64) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
 	var raw json.RawMessage
 	err := dec.Decode(&raw)
 	if optional && err == io.EOF {
 		return true
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Keep the request under %d KiB.", limit>>10))
+		return false
 	}
 	if err != nil || len(raw) == 0 || raw[0] != '{' || dec.Decode(new(any)) != io.EOF {
 		writeError(w, 400, "expected one JSON object")
@@ -255,7 +269,7 @@ func (s *server) handlePluginActionAuthenticated(w http.ResponseWriter, r *http.
 		Confirmed bool          `json:"confirmed"`
 		Values    plugin.Config `json:"values"`
 	}
-	if !pluginBody(w, r, &in, false) {
+	if !pluginBodyUpTo(w, r, &in, false, maxPluginActionBody) {
 		return
 	}
 	out, err := s.plugins.Action(r.Context(), r.PathValue("id"), spec.ID, in.Confirmed, in.Values)

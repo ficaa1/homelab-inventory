@@ -778,11 +778,11 @@ pre.code {
 }
 .form { display: grid; gap: 12px; margin-top: 14px; }
 .form label { font-size: var(--fs-xs); color: var(--text-3); display: block; margin-bottom: 4px; font-weight: 500; }
-.form input, .form select {
+.form input, .form select, .form textarea {
   width: 100%; font-size: var(--fs-md); color: var(--text);
   background: var(--bg); border: 1px solid var(--edge-strong); border-radius: var(--r-sm); padding: 9px 10px;
 }
-.form input:focus, .form select:focus { outline: none; border-color: var(--accent); }
+.form input:focus, .form select:focus, .form textarea:focus { outline: none; border-color: var(--accent); }
 .form .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .form .actions, .actions { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; align-items: center; }
 
@@ -943,6 +943,9 @@ pre.code {
     min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 2px;
   }
   .pv-action > .actions { flex: none; padding: 2px; }
+  .pv-action-fields:has(.pv-editor) { display: flex; flex-direction: column; flex: 1; }
+  .pv-editor-field { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .pv-action textarea.pv-editor { flex: 1; height: auto; min-height: 12rem; resize: none; }
 }
 
 /* ------------------------------------------------------------------ toast */
@@ -1530,6 +1533,17 @@ button.ops-tile { cursor:pointer; }
 .pv-action-list .btn { justify-content: flex-start; text-align: left; }
 .pv-action input[type=checkbox] { width: auto; }
 .pv-action textarea { box-sizing: border-box; width: 100%; min-height: 5rem; font: inherit; }
+.pv-action textarea.pv-editor {
+  min-height: 16rem; height: min(62dvh, 46rem); resize: vertical; font-family: var(--mono); font-size: var(--fs-sm); line-height: 1.55;
+  tab-size: 2; overscroll-behavior: contain;
+}
+.pv-draft { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.drawer:has(.pv-editor) { width: min(880px, 100%); }
+.pv-code pre { margin: 0; padding: 12px 16px; overflow-x: auto; }
+.pv-code pre > code {
+  display: block; font-size: var(--fs-sm); line-height: 1.55; color: var(--text);
+  white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2;
+}
 .pv-action [role=alert]:empty { display: none; }
 .pv-blocks .kpis, .pv-blocks .banner { margin-bottom: 0; }
 .tile .value.info { color: var(--info); }
@@ -2615,8 +2629,12 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
       return;
     }
     if (drawerPopping) { drawerNextRoute = hash; return; }
-    if (location.hash === hash) applyRoute();
-    else location.hash = hash;
+    if (location.hash === hash) {
+      // An action result (a preview) replaces the view at its route; choosing
+      // that route again shows the view itself.
+      if (pv.actionResult) pv.key = "";
+      applyRoute();
+    } else location.hash = hash;
   }
 
   function applyRoute() {
@@ -4963,7 +4981,10 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
   }
 
   var OPERATOR_KEY = "homelab-inventory.operator-token";
+  // A signed-in browser session already carries operator rights (the server
+  // checks it with CSRF), so only token sign-in asks for the operator token.
   function operatorHeaders() {
+    if (auth.status && auth.status.signed_in) return {};
     var value = sessionStorage.getItem(OPERATOR_KEY);
     if (value === null) {
       value = prompt("Operator token (OPERATOR_TOKEN)");
@@ -6996,6 +7017,7 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
   });
 
   var pluginActionsPending = new Set();
+  var pluginDrafts = Object.create(null);
 
   function pluginActionKey(plugin, action) {
     return JSON.stringify([plugin, action.id, action.values || {}]);
@@ -7096,6 +7118,7 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
       var id = "action-field-" + f.key;
       var error = errors[f.key] = h("div", {class: "t-crit sub", id: id + "-error"});
       if (Object.prototype.hasOwnProperty.call(presets, f.key)) {
+        if (f.hidden) return;
         var value = presets[f.key];
         var option = (f.options || []).find(function (o) { return o.value === value; });
         var display = f.type === "bool" ? (value ? "Yes" : "No") : option ? option.label : String(value);
@@ -7103,21 +7126,47 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
         return;
       }
       var type = {bool: "checkbox", number: "number", secret: "password", url: "url"}[f.type] || "text";
-      var tag = f.type === "select" ? "select" : f.type === "text" && (f.key === "items" || f.key === "selections") ? "textarea" : "input";
+      var editor = f.type === "textarea";
+      var tag = f.type === "select" ? "select" : editor || f.type === "text" && (f.key === "items" || f.key === "selections") ? "textarea" : "input";
+      // Source text, not prose: no autocorrect, capitals or smart punctuation.
       var input = h(tag, {id: id, type: tag === "input" ? type : null, required: f.required && f.type !== "bool",
-        autocomplete: f.type === "secret" ? "off" : null, step: type === "number" ? "any" : null,
+        autocomplete: f.type === "secret" || editor ? "off" : null, step: type === "number" ? "any" : null,
+        class: editor ? "pv-editor" : null, spellcheck: editor ? "false" : null, autocapitalize: editor ? "none" : null,
+        autocorrect: editor ? "off" : null, wrap: editor ? "soft" : null, rows: editor ? "16" : null,
         placeholder: f.placeholder, "aria-describedby": (f.help ? id + "-help " : "") + id + "-error"});
       (f.options || []).forEach(function (o) { input.appendChild(h("option", {value: o.value}, [o.label])); });
       if (f.default != null) {
         if (f.type === "bool") input.checked = f.default;
         else input.value = f.default;
       }
+      var restored = null;
+      if (editor) {
+        // A dismissed sheet keeps the edit for this file version until the page
+        // reloads. A save changes the version, so a saved draft never comes back,
+        // while one whose save failed later still does.
+        var draftKey = key + "\u0000" + f.key;
+        if (Object.prototype.hasOwnProperty.call(pluginDrafts, draftKey) && pluginDrafts[draftKey] !== input.value) {
+          input.value = pluginDrafts[draftKey];
+          restored = h("div", {class: "sub pv-draft"}, [h("span", {text: "Restored your unsaved edit."}),
+            h("button", {class: "btn", type: "button", onclick: function () {
+              delete pluginDrafts[draftKey];
+              input.value = f.default != null ? f.default : "";
+              restored.remove();
+              input.focus();
+            }}, ["Start over"])]);
+        }
+        input.addEventListener("input", function () { pluginDrafts[draftKey] = input.value; });
+        input.addEventListener("keydown", function (event) {
+          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); form.requestSubmit(); }
+        });
+      }
       controls.push({field: f, input: input});
-      fields.appendChild(h("div", {}, [h("label", {for: id, text: f.label + (f.required ? " (required)" : "")}),
-        input, f.help ? h("div", {id: id + "-help", class: "sub", text: f.help}) : null, error]));
+      fields.appendChild(h("div", {class: editor ? "pv-editor-field" : null}, [h("label", {for: id, text: f.label + (f.required ? " (required)" : "")}),
+        restored, input, f.help ? h("div", {id: id + "-help", class: "sub", text: f.help}) : null, error]));
     });
     var cancel = h("button", {class: "btn", type: "button", id: "action-cancel"}, ["Cancel"]);
-    var submit = h("button", {class: "btn primary" + (a.destructive ? " destructive" : ""), type: "submit"}, [a.label]);
+    var submitLabel = a.submit || a.label;
+    var submit = h("button", {class: "btn primary" + (a.destructive ? " destructive" : ""), type: "submit"}, [submitLabel]);
     var status = h("div", {role: "alert", class: "t-crit"});
     fields.appendChild(status);
     form.appendChild(h("div", {class: "actions"}, [cancel, submit]));
@@ -7139,6 +7188,8 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
       pluginActionsPending.add(key);
       syncPluginActionButtons(key);
       submit.disabled = true;
+      // Text typed while saving would not be sent, and the sheet closes on success.
+      controls.forEach(function (c) { if (c.field.type === "textarea") c.input.readOnly = true; });
       submit.textContent = "Working…";
       (a.operator ? operatorWrite : write)("/plugins/" + encodeURIComponent(page.plugin) + "/actions/" + encodeURIComponent(a.id),
         "POST", {confirmed: true, values: values}).finally(function () {
@@ -7166,11 +7217,16 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
       }, function (err) {
         if (!drawerExists(sheetID) || !drawerIsOpen()) return;
         submit.disabled = false;
-        submit.textContent = a.label;
-        status.textContent = err.message;
+        submit.textContent = submitLabel;
+        controls.forEach(function (c) { if (c.field.type === "textarea") c.input.readOnly = false; });
+        var inline = false;
         Object.keys(err.fields || {}).forEach(function (key) {
           if (errors[key]) errors[key].textContent = err.fields[key];
+          if (errors[key] && errors[key].isConnected && err.fields[key] === err.message) inline = true;
         });
+        // The alert still announces a message that is already shown under its field.
+        status.className = inline ? "sr-only" : "t-crit";
+        status.textContent = err.message;
         controls.forEach(function (c) {
           if (err.fields && err.fields[c.field.key]) c.input.setAttribute("aria-invalid", "true");
         });
@@ -7283,6 +7339,7 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
       case "chart": return chartBlock(b, fk);
       case "posters": return postersBlock(b, fk);
       case "notice": return notice(b.tone, b.text);
+      case "code": return codeBlock(b);
       case "section":
         if (depth > 2) return null;
         var sec = h("section", { class: "pv-section" }, [str(b.title) ? h("h3", { text: str(b.title) }) : null]);
@@ -7299,6 +7356,15 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
   function cardFor(b, n) {
     var c = h("div", { class: "pv-card" });
     if (str(b.title)) c.appendChild(h("h3", {}, [str(b.title), n != null ? h("span", { class: "n", text: String(n) }) : null]));
+    return c;
+  }
+
+  // File contents, shown verbatim. The text only ever reaches the page as
+  // textContent, so it may contain angle brackets.
+  function codeBlock(b) {
+    var c = cardFor(b), text = typeof b.text === "string" ? b.text : "";
+    c.classList.add("pv-code");
+    c.appendChild(text ? h("pre", {}, [h("code", {text: text})]) : h("div", {class: "pv-empty", text: str(b.empty) || "Empty file"}));
     return c;
   }
 

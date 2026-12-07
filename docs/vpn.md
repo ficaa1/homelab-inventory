@@ -74,8 +74,8 @@ transition-only.
 ## Reconnect manually
 
 Press **Reconnect VPN**, review the gateway and affected dependent containers,
-then confirm. The dashboard asks for the separate operator token, using the same
-flow as other restart actions. Reconnect is available only for the configured
+then confirm. With token sign-in the dashboard also asks for the separate operator
+token, using the same flow as other restart actions. Reconnect is available only for the configured
 actions host and any discovered gateway. Only that gateway's dependents are
 included. If the container set changes, review the new preview and confirm again.
 

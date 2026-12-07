@@ -31,8 +31,9 @@ only if you trust the API server and keep the operator token safe.
 ## Use it
 
 Press the restart button on a container or stack. The dashboard shows what will restart
-and what depends on it, asks you to confirm, then asks for the operator token
-once per browser session. **Admin** lists recent restarts.
+and what depends on it and asks you to confirm. If you signed in with a token
+rather than Google, OIDC or a passkey, it also asks for the operator token once per
+browser session. **Admin** lists recent restarts.
 
 For a detected VPN gateway, **Network → VPN → Reconnect VPN** previews the
 gateway and its dependent containers, then recovers them in order. Optional

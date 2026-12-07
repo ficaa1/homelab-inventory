@@ -1,0 +1,17 @@
+{
+  "api_version": 1,
+  "generated_at": "2026-12-01T09:15:00Z",
+  "skill": {"id": "example-skills/lint-docs", "name": "lint-docs", "source": "example-skills"},
+  "files": [
+    {"path": "SKILL.md", "size": 74},
+    {"path": "references/rules.md", "size": 2048}
+  ],
+  "file": {
+    "path": "SKILL.md",
+    "size": 74,
+    "sha256": "4f2b8e0c6d1a3f5e7b9c0d2e4f6a8b0c1d3e5f7a9b1c3d5e7f9a0b2c4d6e8f0a",
+    "content": "---\nname: lint-docs\ndescription: Lint <docs>.\n---\n\nRun the linter -> fix.\n",
+    "editable": false
+  },
+  "truncated": false
+}

@@ -98,6 +98,11 @@ func ValidateView(v View, manifest Manifest) ([]byte, error) {
 			if !a.matches(registered) {
 				return nil, errors.New("action specification differs from manifest")
 			}
+			for _, f := range a.Fields {
+				if _, preset := a.Values[f.Key]; f.Hidden && !preset {
+					return nil, errors.New("hidden action fields need a preset")
+				}
+			}
 			found = true
 			break
 		}
@@ -131,8 +136,8 @@ func ValidateView(v View, manifest Manifest) ([]byte, error) {
 			if b.Type != "stats" && b.Type != "list" && b.Type != "posters" && len(b.Items) > 0 {
 				return errors.New("items require stats, list or posters")
 			}
-			if b.Type != "notice" && (b.Text != "" || b.Tone != "") {
-				return errors.New("block text and tone require a notice")
+			if b.Type != "notice" && b.Tone != "" || b.Type != "notice" && b.Type != "code" && b.Text != "" {
+				return errors.New("block text requires a notice or code block, and tone a notice")
 			}
 			if b.Type != "chart" && (b.Unit != "" || len(b.Series) > 0) {
 				return errors.New("unit and series require a chart")
@@ -226,7 +231,7 @@ func ValidateView(v View, manifest Manifest) ([]byte, error) {
 						}
 					}
 				}
-			case "notice":
+			case "notice", "code":
 			case "section":
 				if err := walk(b.Blocks, depth+1); err != nil {
 					return err
@@ -248,11 +253,47 @@ func ValidateView(v View, manifest Manifest) ([]byte, error) {
 		return nil, errors.New("view exceeds 1 MiB")
 	}
 	// Inspect decoded strings rather than encoded JSON (encoding/json escapes <).
+	// Code text and textarea defaults are file contents, which the dashboard
+	// only ever sets as text, so they may contain angle brackets.
 	var decoded any
-	if json.Unmarshal(data, &decoded) != nil || !textOnly(decoded) {
+	verbatim, err := withoutVerbatimText(v)
+	if err != nil {
+		return nil, err
+	}
+	checked, err := json.Marshal(verbatim)
+	if err != nil || json.Unmarshal(checked, &decoded) != nil || !textOnly(decoded) {
 		return nil, errors.New("views contain text only; HTML is not allowed")
 	}
 	return data, nil
+}
+
+func withoutVerbatimText(v View) (View, error) {
+	var blocks func([]Block) []Block
+	blocks = func(in []Block) []Block {
+		out := append([]Block(nil), in...)
+		for i := range out {
+			if out[i].Type == "code" {
+				out[i].Text = ""
+			}
+			out[i].Blocks = blocks(out[i].Blocks)
+		}
+		return out
+	}
+	v.Blocks = blocks(v.Blocks)
+	v.Actions = append([]ActionSpec(nil), v.Actions...)
+	for i, a := range v.Actions {
+		a.Fields = append([]Field(nil), a.Fields...)
+		for j, f := range a.Fields {
+			if f.Type == Textarea {
+				a.Fields[j].Default = nil
+				if _, ok := a.Values[f.Key]; ok {
+					return v, errors.New("textarea fields can't be preset")
+				}
+			}
+		}
+		v.Actions[i] = a
+	}
+	return v, nil
 }
 func textOnly(v any) bool {
 	switch x := v.(type) {

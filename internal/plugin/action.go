@@ -20,12 +20,15 @@ type ActionSpec struct {
 	TimeoutSeconds int            `json:"timeout_seconds,omitempty"`
 	ID             string         `json:"id"`
 	Label          string         `json:"label"`
-	Fields         []Field        `json:"fields,omitempty"`
-	Operator       bool           `json:"operator,omitempty"`
+	// Submit labels the sheet's submit button when it differs from Label,
+	// such as "Preview" for an action that only shows a review.
+	Submit   string  `json:"submit,omitempty"`
+	Fields   []Field `json:"fields,omitempty"`
+	Operator bool    `json:"operator,omitempty"`
 }
 
 func (a ActionSpec) validatePresentation() error {
-	if strings.TrimSpace(a.Label) == "" || strings.ContainsAny(a.Label+a.Confirm, "<>") || utf8.RuneCountInString(a.Confirm) > 300 {
+	if strings.TrimSpace(a.Label) == "" || strings.ContainsAny(a.Label+a.Submit+a.Confirm, "<>") || utf8.RuneCountInString(a.Confirm) > 300 || utf8.RuneCountInString(a.Submit) > 40 {
 		return errors.New("invalid action label or confirmation")
 	}
 	if a.Result != "" && a.Result != "view" && a.Result != "toast" {

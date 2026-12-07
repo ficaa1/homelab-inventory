@@ -35,44 +35,12 @@ func validateManifest(m Manifest) error {
 			return err
 		}
 		actions[a.ID] = true
-		if err := validateManifest(Manifest{ID: m.ID, Name: m.Name, Settings: a.Fields}); err != nil {
+		if err := validateFields(a.Fields, true); err != nil {
 			return err
 		}
 	}
-	keys := map[string]bool{}
-	for _, f := range m.Settings {
-		if !keyPattern.MatchString(f.Key) || keys[f.Key] {
-			return errors.New("invalid or duplicate plugin field")
-		}
-		keys[f.Key] = true
-		switch f.Type {
-		case URL, Secret, Text, Number, Bool, Select:
-		default:
-			return errors.New("unknown plugin field type")
-		}
-		if f.Type == Secret && f.Default != nil {
-			return errors.New("secret fields cannot have defaults")
-		}
-		if f.Type != Select && len(f.Options) != 0 {
-			return errors.New("options require a select field")
-		}
-		if f.Type == Select {
-			opts := map[string]bool{}
-			if len(f.Options) == 0 {
-				return errors.New("select field requires options")
-			}
-			for _, o := range f.Options {
-				if opts[o.Value] {
-					return errors.New("duplicate select option")
-				}
-				opts[o.Value] = true
-			}
-		}
-		if f.Default != nil {
-			if _, msg := fieldValue(f, f.Default); msg != "" {
-				return errors.New("invalid plugin field default")
-			}
-		}
+	if err := validateFields(m.Settings, false); err != nil {
+		return err
 	}
 	if m.Tab != nil {
 		if len(m.Tab.Views) == 0 {
@@ -249,4 +217,51 @@ func masked(m Manifest, c Config) Config {
 		}
 	}
 	return out
+}
+
+// Textarea and hidden fields exist only for actions; settings forms don't render them.
+func validateFields(fields []Field, action bool) error {
+	keys := map[string]bool{}
+	for _, f := range fields {
+		if !keyPattern.MatchString(f.Key) || keys[f.Key] {
+			return errors.New("invalid or duplicate plugin field")
+		}
+		keys[f.Key] = true
+		switch f.Type {
+		case URL, Secret, Text, Number, Bool, Select:
+		case Textarea:
+			if !action {
+				return errors.New("textarea fields are for actions")
+			}
+		default:
+			return errors.New("unknown plugin field type")
+		}
+		if f.Hidden && (!action || f.Type == Secret) {
+			return errors.New("only action fields can be hidden")
+		}
+		if f.Type == Secret && f.Default != nil {
+			return errors.New("secret fields cannot have defaults")
+		}
+		if f.Type != Select && len(f.Options) != 0 {
+			return errors.New("options require a select field")
+		}
+		if f.Type == Select {
+			opts := map[string]bool{}
+			if len(f.Options) == 0 {
+				return errors.New("select field requires options")
+			}
+			for _, o := range f.Options {
+				if opts[o.Value] {
+					return errors.New("duplicate select option")
+				}
+				opts[o.Value] = true
+			}
+		}
+		if f.Default != nil {
+			if _, msg := fieldValue(f, f.Default); msg != "" {
+				return errors.New("invalid plugin field default")
+			}
+		}
+	}
+	return nil
 }

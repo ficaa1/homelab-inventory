@@ -26,13 +26,31 @@ the clear, so use it only on a network you control. **Test** reports which one i
 | Overview | Host count, attention items, trials past their end date or ending within the hub's policy window, the model-invoked context cost per host, and a list of hosts with their status |
 | Hosts | One row per host: last report, drift, broken links, refused changes, updates, pending changes, free disk |
 | Host | One host's items that need attention, its provider mapping, its updates and its force requests |
-| Skills | Every skill with its source, mode, trial and per-host usage. Filter by source, origin or mode |
+| Skills | Every skill with its source, mode, trial and per-host usage. Filter by source, origin or mode. Actions: add a trial source from a link, remove the source you filtered by |
+| Source preview | What a link would add, before anything is installed: the source name, the repository, its skills, and the full `SKILL.md` when the link is one skill. Warns about a taken name and skill names already in the fleet. Actions: start the trial |
 | Trials | One section per trial source with its decision table and end date |
-| Skill | One skill: mode, source, hosts and usage. Actions: set its mode |
+| Skill | One skill: mode, source, hosts and usage, its files and the text of one of them (`SKILL.md` first). Actions: set its mode, edit a text file of an own skill |
 | Proxy | The model proxy behind the hub: routing strategy and one row per account with status, cooldowns and quota |
 | Account | One proxy account: quota, cooldowns, recent requests. Actions: routing, enable, refresh, sign in again, reset cooldown |
 | Sign-in | The state and expiry of a proxy sign-in session. Finish a waiting session by pasting the full redirect address |
 | Usage | Planned. Tokens and cost per day and model, quota, and usage per host |
+
+## Trial sources from a link
+
+**Add trial source** on Skills asks for one link: a repository, a folder of skills in it, or one
+skill's folder or `SKILL.md`, on GitHub or GitLab and on the default branch. **Preview** clones it
+on the hub and shows what a trial would add. Nothing changes until **Start trial**, where you can
+rename the source, pick hosts and make the skills model-invoked. A link whose skills share a name
+with skills already in the fleet can't start a trial; link the other skills one at a time.
+
+## Skill files
+
+The Skill view lists a skill's files and shows one of them, `SKILL.md` first. Own skills show what
+is on `main` in the fleet repository; third-party skills show the hub's copy of their source.
+Text files of own skills up to 100 KiB have an **Edit** action. Saving commits the file through
+the hub, and hosts pick it up at their next sync. The hub refuses a save when the file changed
+since you opened it, or when `SKILL.md` no longer parses or renames the skill. Closing the sheet
+keeps your unsent edit until the page reloads.
 
 ## Alerts
 
@@ -79,8 +97,10 @@ reached, the dashboard raises `plugin.unreachable` after three failed polls.
   change gets `/v2`.
 - **Limits.** A response stays under 4 MiB. Lists that hit a cap set `truncated: true` on their
   parent object. Caps: 100 hosts, 2000 skills, 1000 items per host, 100 receipts.
-- **No secrets.** No response contains a secret value, a token or file contents. Files are
-  described by path, hash and line counts only.
+- **No secrets.** No response contains a secret value or a token. Host files are described by
+  path, hash and line counts only. The one exception is `GET /v1/skill-files`, which returns the
+  text of skill files: they come from the fleet repository or a third-party source, never from a
+  host's home.
 - **Untrusted text.** The plugin treats every string from the hub as untrusted. It strips
   control characters and angle brackets and shortens long values before it puts them in a view.
 - **Identifiers.**
@@ -339,6 +359,60 @@ filters on the hub, and they combine.
 - `usage` counts threads that loaded the skill in the last `usage_window_days`. It is `null` when
   the hub has no usage data, which is different from zero threads.
 
+### `GET /v1/skill-files?id=<skill id>[&path=<file>]`
+
+The files of one skill and the text of one of them: `path`, or `SKILL.md` when `path` is left
+out.
+
+```json
+{
+  "api_version": 1,
+  "generated_at": "2026-12-01T09:15:00Z",
+  "skill": {"id": "lint-docs", "name": "lint-docs", "source": null},
+  "files": [{"path": "SKILL.md", "size": 1830}, {"path": "references/style.md", "size": 912}],
+  "file": {"path": "SKILL.md", "size": 1830, "sha256": "4f2c…", "content": "---\nname: lint-docs\n…", "editable": true},
+  "truncated": false
+}
+```
+
+- Own skills are read from `origin/main` in the hub's clone, so they show what hosts install.
+  Third-party skills are read from the hub's clone of the source, or the hub host's own cache.
+- `files` is `null` when the hub has no copy yet: no clone of the fleet repository, or a source
+  it hasn't cloned. It lists at most 500 files and sets `truncated` past that.
+- `file` is `null` when the skill has no `SKILL.md` and no `path` was asked for.
+- `content` is `null` for symlinks, binary files and files over 256 KiB. `sha256` is `null`
+  when the hub didn't read the file.
+- `editable` is true for text files of own skills up to 100 KiB. Third-party skills come from
+  their source and are never editable here.
+- Unknown skills, sources and paths are `404`.
+
+### `GET /v1/source-preview?url=<link>`
+
+Operator token only, because it clones the link on the hub. Resolves a link exactly as
+`add_trial_source` does without a glob or manifest, and changes nothing.
+
+```json
+{
+  "api_version": 1,
+  "generated_at": "2026-12-01T09:15:00Z",
+  "source": {"name": "lint-docs", "url": "https://github.com/example/skills", "glob": "skills/lint-docs/SKILL.md", "manifest": null},
+  "name_taken": false,
+  "skills": [{"name": "lint-docs", "description": "Checks docs for style.", "files": 3}],
+  "skill_md": "---\nname: lint-docs\n…",
+  "collisions": [{"skill": "lint-docs", "with": "own"}]
+}
+```
+
+- `source` is what `add_trial_source` would write. `name_taken` is true when a source already has
+  that name.
+- `skill_md` is the `SKILL.md` text when the link selects one skill, and `null` otherwise or when
+  the file is binary or over 256 KiB.
+- `collisions` lists skills whose names are already installed from `own` skills or another
+  source. Fleet can't install two skills with one name, so adding the source fails until the
+  other one is gone.
+- A link the hub can't use is `422` with `field: url`, as for `add_trial_source`. So is a clone
+  that takes longer than 9 seconds, which keeps the answer inside the hub's write timeout.
+
 ### `GET /v1/trials`
 
 ```json
@@ -549,7 +623,8 @@ Content-Type: application/json
 
 | Action | `params` | Conflicts (`409`) |
 | --- | --- | --- |
-| `add_trial_source` | `name`, `url` (https), exactly one of `glob` or `manifest`, `include` (array of skill names, may be empty for all), `hosts` (array, or `null` for every host), `model_invoked` (bool: `true` = every skill model-invoked, `false` = every skill user-only) | the name is taken |
+| `add_trial_source` | `url` (https), optional `name`, at most one of `glob` or `manifest`, optional `include` (array of skill names, empty for all), optional `hosts` (array, or `null` for every host), `model_invoked` (bool: `true` = every skill model-invoked, `false` = every skill user-only) | the name is taken (`field: name`) |
+| `edit_skill_file` | `skill` (own skill ID), `path` (a file from `GET /v1/skill-files`), `content` (UTF-8 text, 1 byte to 100 KiB), `sha256` (the hash the dashboard showed) | the file changed since `sha256`, or `content` is unchanged; `not_editable` for third-party skills |
 | `set_skill_mode` | `skill` (skill ID), `mode` (`model`, `user` or `exclude`) | `not_editable` for own skills |
 | `end_trial` | `source`, `undecided` (`user`, `exclude` or `suggestion`) | the source isn't on trial |
 | `remove_source` | `source` | `not_editable` when `removable` is false |
@@ -564,6 +639,24 @@ Content-Type: application/json
 
 - `end_trial` keeps every per-skill decision. Other selected skills get `undecided`. With
   `suggestion`, each gets its row's suggestion from `GET /v1/trials`.
+- `add_trial_source` with a `glob` or `manifest` needs a `name` and uses `url` as the clone URL.
+  Without either, `url` is a link: a repository, or a GitHub or GitLab `tree/` or `blob/` link
+  to a folder or `SKILL.md` on the default branch. A link that names another branch, a tag or a
+  commit is refused, because the trial would follow the default branch. The hub clones it and
+  selects:
+  - a skill folder or its `SKILL.md`: that one skill, by its path;
+  - any other folder: the first of `skills/*/SKILL.md`, `*/SKILL.md` or `SKILL.md` that
+    matches inside it;
+  - the repository: `.claude-plugin/plugin.json` when it lists `skills`, then the same globs.
+
+  The name defaults to the skill's name for a single skill and to the repository's name
+  otherwise, with the owner in front of a repository called `skills` (`acme-skills`). A link the
+  hub can't use is `422` with `field: url` and a message that says what to link instead. If the
+  trial is refused, the hub removes the clone it made for it.
+- `edit_skill_file` replaces one file in an own skill and commits it. For `SKILL.md`, the
+  frontmatter must parse and keep the skill's name. A file with CRLF line endings keeps them. The
+  hub then checks that every host can still build its skill plan, like any other change. The
+  receipt's `params.content` is `null`; it keeps `sha256`, not the text.
 - `remove_source` uninstalls the source's skills on every host at their next sync. Hand-edited
   copies (drift) are left in place and reported.
 - `force_file` never writes on the hub. The host overwrites that one file at its next sync, and

@@ -32,6 +32,9 @@ func actionHub(t *testing.T, handler http.HandlerFunc) (*Fleet, *actionTestHost)
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		expected := "Bearer " + readToken
+		if r.URL.Path == "/v1/source-preview" {
+			expected = "Bearer " + operatorToken
+		}
 		if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/v1/actions/") {
 			expected = "Bearer " + operatorToken
 			if !regexp.MustCompile(`^[A-Za-z0-9-]{16,64}$`).MatchString(r.Header.Get("Idempotency-Key")) || r.Header.Get("Content-Type") != "application/json" {
@@ -96,8 +99,9 @@ func checkRequests(t *testing.T, cases []requestCase) {
 }
 func TestFleetRequests(t *testing.T) {
 	checkRequests(t, []requestCase{
-		{"add_trial_source", plugin.Config{"name": "example-skills", "url": "https://git.example.com/skills", "glob": "skills/*", "include": " a, ,b", "hosts": "host-a,host-b,", "model_invoked": true}, `{"name":"example-skills","url":"https://git.example.com/skills","glob":"skills/*","include":["a","b"],"hosts":["host-a","host-b"],"model_invoked":true}`},
-		{"add_trial_source", plugin.Config{"name": "example-skills", "url": "https://git.example.com/skills", "manifest": "skills.json"}, `{"name":"example-skills","url":"https://git.example.com/skills","manifest":"skills.json","include":[],"hosts":null,"model_invoked":false}`},
+		{"add_trial_source", plugin.Config{"url": " https://github.com/acme/skills/tree/main/skills/lint?tab=readme-ov-file#usage ", "name": " ", "hosts": "host-a,host-b,", "model_invoked": true}, `{"url":"https://github.com/acme/skills/tree/main/skills/lint","hosts":["host-a","host-b"],"model_invoked":true}`},
+		{"add_trial_source", plugin.Config{"name": "example-skills", "url": "https://git.example.com/skills"}, `{"name":"example-skills","url":"https://git.example.com/skills","hosts":null,"model_invoked":false}`},
+		{"edit_skill_file", plugin.Config{"skill": "read-notes", "path": "references/notes.md", "sha256": strings.Repeat("0a", 32), "content": "Use <this>\n"}, `{"skill":"read-notes","path":"references/notes.md","sha256":"` + strings.Repeat("0a", 32) + `","content":"Use <this>\n"}`},
 		{"end_trial", plugin.Config{"source": "example-skills", "undecided": "suggestion"}, `{"source":"example-skills","undecided":"suggestion"}`},
 		{"remove_source", plugin.Config{"source": "example-skills"}, `{"source":"example-skills"}`},
 		{"set_skill_mode", plugin.Config{"skill": "example-skills/lint", "mode": "model"}, `{"skill":"example-skills/lint","mode":"model"}`},
@@ -224,9 +228,11 @@ func TestActionLocalValidation(t *testing.T) {
 		params  plugin.Config
 	}{
 		{"remove_source", "source", plugin.Config{"source": "Bad source"}},
-		{"add_trial_source", "name", plugin.Config{"name": "bad name"}},
+		{"add_trial_source", "name", plugin.Config{"name": "bad name", "url": "https://github.com/acme/skills"}},
 		{"add_trial_source", "url", plugin.Config{"name": "example-skills", "url": "http://example.com"}},
-		{"add_trial_source", "glob", plugin.Config{"name": "example-skills", "url": "https://example.com", "glob": "*", "manifest": "manifest"}},
+		{"preview_source", "url", plugin.Config{"url": "https://user@github.com/acme/skills"}},
+		{"preview_source", "url", plugin.Config{"url": "github.com/acme/skills"}},
+		{"edit_skill_file", "content", plugin.Config{"skill": "read-notes", "path": "SKILL.md", "sha256": strings.Repeat("0a", 32), "content": strings.Repeat("a", maxEdit+1)}},
 	} {
 		_, err := p.Action(t.Context(), tc.id, tc.params)
 		var field *plugin.FieldError
