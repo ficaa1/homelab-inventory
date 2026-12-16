@@ -190,6 +190,14 @@ func (t *Integration) Discovery(ctx context.Context, profile string, refresh boo
 	if e != nil {
 		return engine.Report{}, e
 	}
+	r, e := h.discovery(ctx, refresh)
+	if e != nil {
+		return engine.Report{}, e
+	}
+	return h.model.WithRotation(r, t.host.Now()), nil
+}
+
+func (h *household) discovery(ctx context.Context, refresh bool) (engine.Report, error) {
 	var r engine.Report
 	if refresh {
 		r = h.feed.Refresh(ctx)
@@ -343,7 +351,7 @@ func (t *Integration) View(ctx context.Context, name string, q url.Values) (plug
 		v.Blocks = append(v.Blocks, plugin.Block{Type: "notice", Tone: "info", Text: "Import an export ZIP as base64, or configure public Letterboxd sync. Imports and verdicts never write to upstream services."})
 		return v, nil
 	} else {
-		r, e := t.Discovery(ctx, id, false)
+		r, e := h.discovery(ctx, false)
 		if e != nil {
 			return v, e
 		}
@@ -461,7 +469,7 @@ func (t *Integration) Picks(ctx context.Context, profile, kind string, familiar 
 	if e != nil {
 		return nil, e
 	}
-	r, e := t.Discovery(ctx, profile, false)
+	r, e := h.discovery(ctx, false)
 	if e != nil {
 		return nil, e
 	}
