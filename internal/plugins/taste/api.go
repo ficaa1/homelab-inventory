@@ -177,7 +177,7 @@ func (t *Integration) API(ctx context.Context, req plugin.APIRequest) (plugin.AP
 		}
 		return jsonOK(out)
 	case route("GET", "watchlist"):
-		r, err := t.Discovery(ctx, profile, false)
+		r, err := h.discovery(ctx, false)
 		if err != nil {
 			return plugin.APIResponse{}, err
 		}

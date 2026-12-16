@@ -46,6 +46,15 @@ successfully fetched empty lists use `[]`. Health failures do not remove capabil
 flags. Verdicts are loved, liked, meh, disliked, seen, pass or empty (clear).
 Preferences, feedback and request receipts are household-profile scoped.
 
+`GET /discover` and `POST /discover/refresh` may include an optional `rotation`
+object. Its `movies` list contains up to 350 eligible movie picks in ordinary
+discovery order. `personalized` ranks a subset by TMDB ID and `unfamiliar` lists
+ranked movies whose known directors are absent from the rating history.
+Clients can use the original
+`titles` and `lanes` unchanged when rotation is absent. The server omits rotation
+if the profile's local ranking is missing, invalid, over seven days old, or
+would push the response above 1 MiB.
+
 Request outcomes retain duplicate and ambiguous-result protection across restart.
 An unknown outcome must be inspected upstream before retrying; clients never
 replay timed-out requests. Ordinary Media dashboard reads never submit requests.

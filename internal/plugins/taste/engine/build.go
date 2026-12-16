@@ -47,6 +47,9 @@ func build(ctx context.Context, h History, c Catalog, owner int, now time.Time, 
 	if profile != nil && profile.Owner != owner {
 		return empty("unavailable"), fmt.Errorf("Letterboxd owner mismatch")
 	}
+	if model != nil && model.Owner != owner {
+		return empty("unavailable"), fmt.Errorf("taste model owner mismatch")
+	}
 	if c == nil || owner <= 0 || (h == nil && profile == nil) {
 		return empty("unconfigured"), nil
 	}
@@ -315,6 +318,9 @@ func build(ctx context.Context, h History, c Catalog, owner int, now time.Time, 
 	}
 	if model != nil {
 		report.Seeds = append(report.Seeds, model.Seeds...)
+		if h != nil && historyErr == nil {
+			report.poolOwner = owner
+		}
 		byKey := map[string]Pick{}
 		for i, t := range model.Picks {
 			if watchedIDs[key(t.Kind, t.ID)] || watched[nameKey(t.Kind, t.Title, t.Year)] || watched[nameKey(t.Kind, t.Title, "")] {
@@ -322,6 +328,9 @@ func build(ctx context.Context, h History, c Catalog, owner int, now time.Time, 
 			}
 			p := Pick{BrowseTitle: t.BrowseTitle, Reason: t.Reason, Because: t.Because, Seeds: t.Seeds, Availability: availability(t.Kind, t.ID), Rating: t.Rating, ReleasedAt: t.Date}
 			byKey[key(t.Kind, t.ID)] = p
+			if report.poolOwner != 0 && p.Kind == "movie" {
+				report.moviePool = append(report.moviePool, p)
+			}
 			if len(report.Titles) < 100 {
 				report.Titles = append(report.Titles, p)
 			}

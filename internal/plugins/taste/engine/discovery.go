@@ -64,7 +64,13 @@ type Report struct {
 	Seeds         []Seed         `json:"seeds"`
 	Lanes         []Lane         `json:"lanes,omitempty"`
 	Titles        []Pick         `json:"titles"`
+	Rotation      *Rotation      `json:"rotation,omitempty"`
 	Partial       bool           `json:"partial"`
+
+	// Retain the filtered model pool in the shared cache. Only a TV response
+	// with a matching household rank file may expose it.
+	moviePool []Pick
+	poolOwner int
 }
 
 func empty(status string) Report {
