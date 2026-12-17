@@ -434,3 +434,67 @@ func TestActionWorkingReceiptOnAcceptedAndReplay(t *testing.T) {
 		t.Fatal("expected key reuse through the done replay, then a new key")
 	}
 }
+
+func TestCheckoutChoices(t *testing.T) {
+	var data map[string]any
+	if err := json.Unmarshal(fixture(t, "host-a"), &data); err != nil {
+		t.Fatal(err)
+	}
+	host := data["host"].(map[string]any)
+	host["sync_skipped"] = "dirty checkout"
+	report := data["report"].(map[string]any)
+	sha := strings.Repeat("a", 64)
+	report["checkout"] = map[string]any{"sha256": sha, "files": []any{map[string]any{"path": "skills/notes/SKILL.md", "status": "modified", "diff": map[string]int{"lines_added": 3}}}}
+	p, _ := actionHub(t, func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(data) })
+	view := func() plugin.View { return checkedView(t, p, "host", url.Values{"name": {"host-a"}}) }
+	v := view()
+	if len(v.Actions) != 2 || v.Actions[0].ID != "commit_checkout" || v.Actions[1].ID != "discard_checkout" || !v.Actions[1].Destructive {
+		t.Fatal(v.Actions)
+	}
+	assertText(t, v.Blocks[0], "Changes blocking sync", "skills/notes/SKILL.md", "+3")
+	for _, a := range v.Actions {
+		if !a.Operator || a.Values["live_sha256"] != sha || !strings.Contains(a.Confirm, "skills/notes/SKILL.md") {
+			t.Fatal(a)
+		}
+		checkRequests(t, []requestCase{{a.ID, a.Values, `{"host":"host-a","live_sha256":"` + sha + `"}`}})
+	}
+	report["force_requests"] = []any{map[string]string{"checkout": "discard", "state": "queued"}}
+	if len(view().Actions) > 0 {
+		t.Fatal("duplicate resolution offered")
+	}
+	report["force_requests"] = nil
+	host["last_seen_at"] = "2026-12-01T04:03:00Z"
+	if len(view().Actions) > 0 {
+		t.Fatal("offline host offered actions")
+	}
+	host["last_seen_at"] = data["generated_at"]
+	report["checkout"] = nil
+	if len(view().Actions) > 0 {
+		t.Fatal("legacy heartbeat offered actions")
+	}
+}
+
+func TestSingleSkillSourceOpensDetail(t *testing.T) {
+	var data map[string]any
+	if err := json.Unmarshal(fixture(t, "skills"), &data); err != nil {
+		t.Fatal(err)
+	}
+	data["skills"] = data["skills"].([]any)[:1]
+	data["sources"].([]any)[0].(map[string]any)["counts"] = map[string]int{"skills": 1}
+	p, _ := actionHub(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/skill-files" {
+			w.WriteHeader(404)
+			return
+		}
+		json.NewEncoder(w).Encode(data)
+	})
+	v := checkedView(t, p, "skills", nil)
+	link := v.Blocks[1].Items[0].Link
+	if v.Blocks[0].Type != "filters" || link.View != "skill" || link.Params["id"] != "example-skills/lint-docs" || link.Params["source"] != "example-skills" {
+		t.Fatal(link)
+	}
+	detail := checkedView(t, p, "skill", url.Values{"source": {link.Params["source"]}, "id": {link.Params["id"]}})
+	if len(detail.Actions) != 2 || detail.Actions[1].ID != "remove_source" {
+		t.Fatal(detail.Actions)
+	}
+}

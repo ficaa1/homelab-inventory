@@ -121,6 +121,7 @@ is the union of these types:
 | Type | Fields |
 | --- | --- |
 | `stats` | `items`: label, value, hint, tone |
+| `filters` | title and up to eight items with a title and internal link. Exactly one item has `selected: true` |
 | `list` | title, empty; `items`: title, subtitle, meta, tone, image, progress, badges, link |
 | `table` | title, empty, columns, rows |
 | `posters` | title, empty; `items`: title, subtitle, image, badge, progress, link |

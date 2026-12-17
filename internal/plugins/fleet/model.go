@@ -69,6 +69,16 @@ type hostResponse struct {
 	Report *report
 }
 type report struct {
+	Checkout *struct {
+		SHA   string `json:"sha256"`
+		Files []struct {
+			Path, Status string
+			Diff         *struct {
+				Added   int `json:"lines_added"`
+				Removed int `json:"lines_removed"`
+			}
+		}
+	}
 	OK    *int `json:"ok_count"`
 	Items []struct {
 		ID, Path, Harness, Kind, State, Detail string
@@ -82,8 +92,8 @@ type report struct {
 	Providers []struct{ Harness, Provider, Endpoint string }
 	Updates   []struct{ Component, Installed, Latest, Apply string }
 	Requests  []struct {
-		Item, State string
-		Requested   time.Time `json:"requested_at"`
+		Item, State, Checkout string
+		Requested             time.Time `json:"requested_at"`
 	} `json:"force_requests"`
 }
 

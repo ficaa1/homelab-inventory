@@ -35,6 +35,13 @@ the clear, so use it only on a network you control. **Test** reports which one i
 | Sign-in | The state and expiry of a proxy sign-in session. Finish a waiting session by pasting the full redirect address |
 | Usage | Planned. Tokens and cost per day and model, quota, and usage per host |
 
+On **Skills**, a source containing one skill opens that skill directly. Selecting a bundle
+or mode puts matching skills first. Tap **Skills** again to clear all filters.
+
+A host with a blocked sync shows the affected files and available actions above its stats.
+Review the changes, then confirm **Commit & sync** to publish them to the fleet or
+**Discard & sync** to lose those local edits. See [Resolving a blocked sync](#resolving-a-blocked-sync).
+
 ## Trial sources from a link
 
 **Add trial source** on Skills asks for one link: a repository, a folder of skills in it, or one
@@ -303,6 +310,30 @@ One host's last report. `report` is `null` if the host never reported.
   `report` (another tool applies it).
 - `force_requests[].state`: `queued`, `applied`, `stale` (the live hash changed before the host
   picked it up, so nothing was overwritten) or `failed`. Requests older than 30 days are dropped.
+
+#### Resolving a blocked sync
+
+A host that skipped sync because of uncommitted changes can include `report.checkout`.
+It contains a SHA-256 fingerprint (`sha256`) and `files` with relative `path`, `status`
+(added, modified or deleted) and optional line counts in `diff`. No local file text leaves
+the host for review. The inventory still reflects the last successful sync.
+
+The operator can queue **Commit & sync** or **Discard & sync** against that fingerprint.
+The hub starts a sync on its own host immediately. Other hosts collect the request at
+their next check-in. Reviews and requests expire after 30 minutes. The host checks the
+entire snapshot again before acting. A commit fast-forwards over unrelated updates and
+pushes to main without force. A discard restores the listed tracked files and removes
+listed additions. Both resume normal sync in the same run.
+
+Checkout requests appear in `force_requests` with `checkout` set to `commit` or `discard`.
+They are delivered once, progress from `queued` to `sent`, and end as `applied`, `stale`,
+`failed` or `unconfirmed` if the host did not acknowledge the result. Inspect the host
+before retrying a failed or unconfirmed operation. A rejected push can leave edits staged.
+
+If there is no complete review, resolve the checkout locally. Reviews cover up to 20
+ordinary tracked file changes and new Markdown files under `skills/`. Partial staging,
+conflicts, in-progress Git operations, host profiles, certificates, other loose files and
+unsupported paths or file types require local review.
 
 ### `GET /v1/skills`
 
@@ -593,9 +624,8 @@ Content-Type: application/json
 {"params": {"source": "example-skills", "undecided": "user"}}
 ```
 
-- **One change per action.** Each action is one change to the fleet repository, which the hub
-  commits and pushes, except `force_file`, which queues a request for one host. Hosts apply
-  repository changes on their next sync.
+- **One change per action.** The hub commits and pushes repository changes. File replacements
+  and checkout decisions go to one host. Other hosts pick up published changes on their next sync.
 - **Idempotency.** `Idempotency-Key` is required: 16 to 64 characters from `[A-Za-z0-9-]`. The
   hub authenticates, then looks up the key before validation, locking or rate limiting. A known
   key always returns its stored receipt with HTTP 200 and `"replayed": true`. The hub keeps
@@ -628,6 +658,7 @@ Content-Type: application/json
 | `set_skill_mode` | `skill` (skill ID), `mode` (`model`, `user` or `exclude`) | `not_editable` for own skills |
 | `end_trial` | `source`, `undecided` (`user`, `exclude` or `suggestion`) | the source isn't on trial |
 | `remove_source` | `source` | `not_editable` when `removable` is false |
+| `commit_checkout`, `discard_checkout` | `host`, `live_sha256` from `report.checkout.sha256` | missing, changed or stale review, or another request is pending |
 | `force_file` | `host`, `item` (item ID), `live_sha256` (the hash the dashboard showed) | the item isn't `forceable`, or its live hash changed |
 | `proxy_set_strategy` | `strategy`, `etag` | the routing changed since `etag` |
 | `proxy_set_account_routing` | `account`, `priority` (integer), `weight` (0 to 1000000; 0 leaves the account out under weighted routing) | |

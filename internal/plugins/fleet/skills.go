@@ -112,7 +112,7 @@ func (c *skillCounts) label() string {
 }
 
 func (p *Fleet) skills(data skillsResponse, filters skillFilters) []plugin.Block {
-	show := plugin.Block{Type: "list", Title: "Show"}
+	show := plugin.Block{Type: "filters", Title: "Skill mode"}
 	sourceFilter := filters.source
 	if p.word(sourceFilter) != sourceFilter {
 		sourceFilter = ""
@@ -120,17 +120,20 @@ func (p *Fleet) skills(data skillsResponse, filters skillFilters) []plugin.Block
 	for _, key := range []string{"", "model", "user", "exclude"} {
 		title := modes[key]
 		if key == "" {
-			title = "All skills"
+			title = "All"
 		}
 		link := skillFilters{source: sourceFilter, mode: key, origin: filters.origin}.link()
-		it := plugin.Item{Title: title, Link: link}
-		if key == filters.mode {
-			it.Badges = []plugin.Badge{badge("Showing", "info")}
-		}
+		it := plugin.Item{Title: title, Link: link, Selected: key == filters.mode}
 		show.Items = append(show.Items, it)
 	}
 	sources := plugin.Block{Type: "list", Title: "Sources"}
 	trials := map[string]*trialDates{}
+	single := map[string]string{}
+	for _, skill := range data.Skills {
+		if skill.Source != nil && skillID.MatchString(skill.ID) && p.word(skill.ID) == skill.ID {
+			single[*skill.Source] = skill.ID
+		}
+	}
 	for _, s := range data.Sources {
 		if s.Origin == "own" {
 			continue
@@ -143,6 +146,11 @@ func (p *Fleet) skills(data skillsResponse, filters skillFilters) []plugin.Block
 				origin = ""
 			}
 			it.Link = skillFilters{source: s.Name, mode: filters.mode, origin: origin}.link()
+			// A one-skill source has no intermediate choice to make.
+			if id := single[s.Name]; s.Counts != nil && s.Counts.Skills == 1 && id != "" {
+				it.Link = detailLink("skill", "id", id)
+				it.Link.Params["source"] = s.Name
+			}
 		}
 		if filters.source == s.Name {
 			it.Badges = []plugin.Badge{badge("Showing", "info")}
@@ -207,11 +215,24 @@ func (p *Fleet) skills(data skillsResponse, filters skillFilters) []plugin.Block
 		}
 		rows.Items = append(rows.Items, item)
 	}
-	blocks := []plugin.Block{show, sources}
+	blocks := []plugin.Block{show}
+	filtered := filters.source != "" || filters.origin != "" || filters.mode != ""
+	if !filtered {
+		blocks = append(blocks, sources)
+	}
 	if data.Truncated {
 		blocks = append(blocks, notice("info", "The hub returned the first 2000 skills."))
 	}
-	return append(blocks, rows)
+	if filters.source != "" {
+		rows.Title = p.word(filters.source)
+	} else if filters.origin == "own" {
+		rows.Title = "Own skills"
+	}
+	blocks = append(blocks, rows)
+	if filtered {
+		blocks = append(blocks, sources)
+	}
+	return blocks
 }
 
 func (p *Fleet) trials(data trialsResponse) []plugin.Block {
@@ -281,9 +302,13 @@ func (p *Fleet) trials(data trialsResponse) []plugin.Block {
 
 func (p *Fleet) sourceActions(v *plugin.View, data skillsResponse, filters skillFilters) {
 	p.offer(v, "preview_source", "", "Fleet shows the link's skills first. Nothing is installed until you start the trial.", nil, nil)
+	p.removeAction(v, data, filters.source)
+}
+
+func (p *Fleet) removeAction(v *plugin.View, data skillsResponse, source string) {
 	for _, s := range data.Sources {
-		if s.Removable && filters.source == s.Name && sourceID.MatchString(s.Name) {
-			p.offer(v, "remove_source", "Remove source "+s.Name, "Remove "+s.Name+"? Its skills are uninstalled on every host at their next sync. Hand-edited copies stay and are reported.", plugin.Config{"source": s.Name}, nil)
+		if s.Removable && source == s.Name && sourceID.MatchString(s.Name) {
+			p.offer(v, "remove_source", "Remove source", "Remove "+s.Name+"? Its skills are uninstalled on every host at their next sync. Hand-edited copies stay and are reported.", plugin.Config{"source": s.Name}, nil)
 			return
 		}
 	}
@@ -364,6 +389,14 @@ func (p *Fleet) skillDetail(v *plugin.View, data skillsResponse, id string) bool
 				defaults["mode"] = s.Mode
 			}
 			p.offer(v, "set_skill_mode", "", "Change the mode for "+p.clean(s.Name, 120)+"? Hosts apply the new mode at their next sync.", plugin.Config{"skill": id}, defaults)
+		}
+		if s.Source != nil {
+			for _, src := range data.Sources {
+				if src.Name == *s.Source && src.Counts != nil && src.Counts.Skills == 1 {
+					p.removeAction(v, data, *s.Source)
+					break
+				}
+			}
 		}
 		return true
 	}

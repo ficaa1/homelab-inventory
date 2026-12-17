@@ -64,6 +64,8 @@ func fleetActions() []plugin.ActionSpec {
 		edit,
 		action("end_trial", "End trial", true, source, choice("undecided", "Undecided skills", plugin.Option{Value: "user", Label: "User-only"}, plugin.Option{Value: "exclude", Label: "Excluded"}, plugin.Option{Value: "suggestion", Label: "Each skill's suggestion"})),
 		action("remove_source", "Remove source", true, source),
+		action("commit_checkout", "Commit & sync", false, hidden("host", "Host"), hidden("live_sha256", "Checkout version")),
+		action("discard_checkout", "Discard & sync", true, hidden("host", "Host"), hidden("live_sha256", "Checkout version")),
 		action("force_file", "Overwrite file", true, field("host", "Host", plugin.Text), field("item", "Item", plugin.Text), field("live_sha256", "Current file hash", plugin.Text)),
 	}
 }
@@ -179,6 +181,10 @@ func actionParams(id string, in plugin.Config) (plugin.Config, error) {
 	case "set_skill_mode":
 		if !skillID.MatchString(get("skill")) {
 			return nil, badField("skill", "Choose a skill from Skills.")
+		}
+	case "commit_checkout", "discard_checkout":
+		if !hostID.MatchString(get("host")) || !fileHash.MatchString(get("live_sha256")) {
+			return nil, errors.New("Reopen the host and review its latest changes.")
 		}
 	case "force_file":
 		if !hostID.MatchString(get("host")) {

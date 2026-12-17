@@ -184,7 +184,8 @@ func (p *Fleet) hosts(data hostsResponse) ([]plugin.Block, error) {
 }
 
 var receiptStates = map[string]plugin.Badge{"done": badge("Done", "ok"), "working": badge("Working", "info"), "failed": badge("Failed", "crit")}
-var actionWords = map[string]string{"preview_source": "Preview source", "add_trial_source": "Add trial source", "edit_skill_file": "Edit skill file", "set_skill_mode": "Set skill mode", "end_trial": "End trial", "remove_source": "Remove source", "force_file": "Force file",
+var actionWords = map[string]string{
+	"commit_checkout": "Commit and sync", "discard_checkout": "Discard and sync", "preview_source": "Preview source", "add_trial_source": "Add trial source", "edit_skill_file": "Edit skill file", "set_skill_mode": "Set skill mode", "end_trial": "End trial", "remove_source": "Remove source", "force_file": "Force file",
 	"proxy_set_strategy": "Change routing strategy", "proxy_set_account_routing": "Change account routing", "proxy_set_account_enabled": "Enable or disable account",
 	"proxy_refresh_account": "Renew access", "proxy_reset_cooldown": "Reset cooldown"}
 var reauthChanges = map[string]string{"proxy_reauth_start": "Sign-in started for ", "proxy_reauth_finish": "Sign-in finished for "}
@@ -196,7 +197,11 @@ func (p *Fleet) overview(ctx context.Context, data overviewResponse) ([]plugin.B
 	var stale, notReporting, waiting, attention, affected, pending, reportedCounts, knownCommits int
 	cost := table("Model-invoked skills", "No context cost reported", col("host", "Host"), col("harness", "Harness"), number("tokens", "Tokens (est.)"), number("skills", "Skills"), number("chars", "Characters"))
 	var skipped []string
+	var blocked int
 	for _, h := range data.Hosts {
+		if h.Skipped != nil {
+			blocked++
+		}
 		switch {
 		case h.stale(data.hostEnvelope):
 			stale++
@@ -290,7 +295,17 @@ func (p *Fleet) overview(ctx context.Context, data overviewResponse) ([]plugin.B
 	if data.Trials == nil {
 		trials.Value, trials.Hint = "Not reported", ""
 	}
-	blocks := append(data.hostListNotices(), plugin.Block{Type: "stats", Items: []plugin.Item{hosts, att, trials, sync}}, p.hostList(data.hostsResponse), cost)
+	stats := plugin.Block{Type: "stats", Items: []plugin.Item{hosts, att, trials, sync}}
+	list := p.hostList(data.hostsResponse)
+	blocks := data.hostListNotices()
+	if blocked > 0 {
+		// Put the affected host within reach before the overview tiles.
+		stats.Items[3].Hint = plural(blocked, "host skipped sync", "hosts skipped sync")
+		stats.Items[3].Tone = "warn"
+		blocks = append(blocks, list, stats, cost)
+	} else {
+		blocks = append(blocks, stats, list, cost)
+	}
 	if len(skipped) > 0 {
 		blocks = append(blocks, notice("info", "Context cost not reported for "+strings.Join(skipped, ", ")))
 	}
@@ -345,7 +360,8 @@ func (p *Fleet) recentAccountLabels(ctx context.Context, data overviewResponse) 
 
 var itemStates = map[string]string{"pending": "Pending", "drift": "Drift", "refused": "Refused", "broken_link": "Broken link", "remove": "To remove"}
 var applyWords = map[string]string{"auto": "fleet sync", "manual": "fleet on the host", "report": "Another tool"}
-var forceStates = map[string]plugin.Badge{"queued": badge("Queued", "info"), "applied": badge("Applied", "ok"), "stale": badge("Stale, not applied", "warn"), "failed": badge("Failed", "crit")}
+var forceStates = map[string]plugin.Badge{
+	"sent": badge("In progress", "info"), "unconfirmed": badge("Check host", "warn"), "queued": badge("Queued", "info"), "applied": badge("Applied", "ok"), "stale": badge("Stale, not applied", "warn"), "failed": badge("Failed", "crit")}
 
 func (p *Fleet) label(raw string, words map[string]string) string {
 	if s, ok := words[raw]; ok {
@@ -396,9 +412,6 @@ func (p *Fleet) hostDetail(data hostResponse) ([]plugin.Block, error) {
 		if r := p.skipReason(h); r != "" {
 			synced.Hint, synced.Tone = r, "warn"
 		}
-		if synced.Value != commit {
-			synced.Hint = join(synced.Hint, commit)
-		}
 	}
 	free := plugin.Item{Label: "Free disk", Value: "Not reported"}
 	if _, ok := h.Disk.ratio(); ok {
@@ -418,11 +431,9 @@ func (p *Fleet) hostDetail(data hostResponse) ([]plugin.Block, error) {
 	if h.Version != nil {
 		full := p.word(*h.Version)
 		version.Value = shortRevision(full)
-		if version.Value != full {
-			version.Hint = full
-		}
 	}
-	blocks := []plugin.Block{{Type: "stats", Items: []plugin.Item{last, synced, free, matches, version}}}
+	blocks := p.checkoutBlocks(data)
+	blocks = append(blocks, plugin.Block{Type: "stats", Items: []plugin.Item{last, synced, free, matches, version}})
 	if c := h.Counts; c != nil {
 		switch {
 		case c.Refused == 1:
@@ -470,6 +481,16 @@ func (p *Fleet) hostDetail(data hostResponse) ([]plugin.Block, error) {
 		}
 		blocks = append(blocks, list)
 	}
+	var revisions []string
+	if h.Commit != nil && revisionSHA.MatchString(*h.Commit) {
+		revisions = append(revisions, "Synced  "+*h.Commit)
+	}
+	if h.Version != nil && revisionSHA.MatchString(*h.Version) {
+		revisions = append(revisions, "Fleet   "+*h.Version)
+	}
+	if len(revisions) > 0 {
+		blocks = append(blocks, plugin.Block{Type: "code", Title: "Full revisions", Text: strings.Join(revisions, "\n")})
+	}
 	return blocks, nil
 }
 
@@ -478,6 +499,14 @@ func (p *Fleet) forceActions(v *plugin.View, data hostResponse) {
 		return
 	}
 	host := data.Host.Name
+	if data.Host.Skipped != nil {
+		// A skipped report inherits old inventory. Only its checkout is current.
+		if data.Report.Checkout != nil {
+			v.RefreshSeconds = 10
+		}
+		p.checkoutActions(v, data)
+		return
+	}
 	for _, item := range data.Report.Items {
 		if !item.Forceable {
 			continue
@@ -493,4 +522,73 @@ func (p *Fleet) forceActions(v *plugin.View, data hostResponse) {
 			return
 		}
 	}
+}
+
+func (p *Fleet) checkoutBlocks(data hostResponse) []plugin.Block {
+	h, r := data.Host, data.Report
+	if h.Skipped == nil || *h.Skipped != "dirty checkout" {
+		return nil
+	}
+	if r.Checkout == nil || len(r.Checkout.Files) == 0 {
+		return []plugin.Block{notice("warn", "Sync blocked by local changes. No safe file list is available. Review the checkout on "+p.word(h.Name)+".")}
+	}
+	changes := plugin.Block{Type: "list", Title: "Changes blocking sync"}
+	for _, f := range r.Checkout.Files {
+		item := plugin.Item{Title: p.clean(f.Path, 240), Subtitle: p.label(f.Status, map[string]string{"added": "Added", "modified": "Modified", "deleted": "Deleted"})}
+		if d := f.Diff; d != nil {
+			item.Subtitle = join(item.Subtitle, fmt.Sprintf("+%d −%d lines", d.Added, d.Removed))
+		}
+		changes.Items = append(changes.Items, item)
+	}
+	status := ""
+	for _, req := range r.Requests {
+		if req.Checkout != "" {
+			switch req.State {
+			case "queued":
+				status = "Waiting for " + p.word(h.Name) + " to check in."
+			case "sent":
+				status = "Resolving changes on " + p.word(h.Name) + "."
+			case "failed":
+				status = "Couldn’t " + p.word(req.Checkout) + ". Check the checkout and Git permissions on " + p.word(h.Name) + "."
+			case "stale":
+				status = "The changes no longer matched. Review the current files."
+			case "unconfirmed":
+				status = "No confirmation from the host. Review its current changes."
+			default:
+				status = ""
+			}
+		}
+	}
+	if h.notReporting(data.Generated) {
+		status = "Waiting for a fresh report from " + p.word(h.Name) + "."
+	}
+	if status != "" {
+		return []plugin.Block{notice("warn", status), changes}
+	}
+	return []plugin.Block{changes}
+}
+
+func (p *Fleet) checkoutActions(v *plugin.View, data hostResponse) {
+	h, r := data.Host, data.Report
+	if *h.Skipped != "dirty checkout" || h.Seen == nil || h.notReporting(data.Generated) || r.Checkout == nil || !fileHash.MatchString(r.Checkout.SHA) || len(r.Checkout.Files) == 0 || len(r.Checkout.Files) > 20 {
+		return
+	}
+	for _, req := range r.Requests {
+		if req.Checkout != "" && (req.State == "queued" || req.State == "sent") {
+			return
+		}
+	}
+	for _, f := range r.Checkout.Files {
+		if !skillFile(f.Path) || p.clean(f.Path, 240) != f.Path {
+			return
+		}
+	}
+	subject := plural(len(r.Checkout.Files), "file", "files")
+	if len(r.Checkout.Files) == 1 {
+		subject = p.clean(r.Checkout.Files[0].Path, 115)
+	}
+	values := plugin.Config{"host": h.Name, "live_sha256": r.Checkout.SHA}
+	when := " Sync runs at check-in."
+	p.offer(v, "commit_checkout", "", "Commit "+subject+" on "+h.Name+" and push to main? Other hosts will receive these changes."+when, values, nil)
+	p.offer(v, "discard_checkout", "", "Discard local changes to "+subject+" on "+h.Name+"? Edits and new files will be lost."+when, values, nil)
 }

@@ -42,8 +42,9 @@ type Block struct {
 	Blocks  []Block          `json:"blocks,omitempty"`
 }
 
-// Item is shared by stats, list and posters; each block admits its own fields.
+// Item is shared by stats, list, filters and posters; each block admits its own fields.
 type Item struct {
+	Selected bool      `json:"selected,omitempty"`
 	Label    string    `json:"label,omitempty"`
 	Value    string    `json:"value,omitempty"`
 	Hint     string    `json:"hint,omitempty"`
@@ -133,8 +134,8 @@ func ValidateView(v View, manifest Manifest) ([]byte, error) {
 			if b.Type != "table" && (len(b.Rows) > 0 || len(b.Columns) > 0) {
 				return errors.New("rows and columns require a table")
 			}
-			if b.Type != "stats" && b.Type != "list" && b.Type != "posters" && len(b.Items) > 0 {
-				return errors.New("items require stats, list or posters")
+			if b.Type != "stats" && b.Type != "list" && b.Type != "filters" && b.Type != "posters" && len(b.Items) > 0 {
+				return errors.New("items require stats, list, filters or posters")
 			}
 			if b.Type != "notice" && b.Tone != "" || b.Type != "notice" && b.Type != "code" && b.Text != "" {
 				return errors.New("block text requires a notice or code block, and tone a notice")
@@ -143,8 +144,15 @@ func ValidateView(v View, manifest Manifest) ([]byte, error) {
 				return errors.New("unit and series require a chart")
 			}
 			switch b.Type {
-			case "stats", "list", "posters":
+			case "stats", "list", "posters", "filters":
+				selected := 0
 				for _, i := range b.Items {
+					if i.Selected {
+						selected++
+					}
+					if b.Type == "filters" && (i.Title == "" || i.Link == nil || i.Link.View == "" || i.Badge != nil || len(i.Badges) > 0 || i.Subtitle != "" || i.Meta != "" || i.Progress != nil || i.Image != "" || i.Tone != "") {
+						return errors.New("filters require plain titles and internal links")
+					}
 					if !toneOK(i.Tone) {
 						return errors.New("invalid item tone")
 					}
@@ -175,6 +183,9 @@ func ValidateView(v View, manifest Manifest) ([]byte, error) {
 					if b.Type == "list" && i.Badge != nil || b.Type == "posters" && (len(i.Badges) > 0 || i.Meta != "" || i.Tone != "") {
 						return errors.New("invalid item fields")
 					}
+				}
+				if b.Type == "filters" && (selected != 1 || len(b.Items) > 8 || b.Title == "") || b.Type != "filters" && selected > 0 {
+					return errors.New("only filters have a selected item and require exactly one")
 				}
 			case "table":
 				keys := map[string]bool{}

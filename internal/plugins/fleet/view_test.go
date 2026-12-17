@@ -31,7 +31,7 @@ func assertText(t *testing.T, v any, parts ...string) {
 func TestManifestAndViews(t *testing.T) {
 	h := fixtureHub(t)
 	m := h.Manifest()
-	if m.ID != "fleet" || m.Version != "1" || m.Name != "Fleet" || m.Tab.Icon != "grid" || len(m.Actions) != 14 {
+	if m.ID != "fleet" || m.Version != "1" || m.Name != "Fleet" || m.Tab.Icon != "grid" || len(m.Actions) != 16 {
 		t.Fatal(m)
 	}
 	var names []string
@@ -101,7 +101,7 @@ func TestManifestAndViews(t *testing.T) {
 		}},
 		{"skills", "", func(t *testing.T, v plugin.View) {
 			show, sources, rows := v.Blocks[0], v.Blocks[1], v.Blocks[2]
-			if len(show.Items) != 4 || len(show.Items[0].Badges) != 1 || !maps.Equal(sources.Items[2].Link.Params, map[string]string{"origin": "own"}) {
+			if len(show.Items) != 4 || !show.Items[0].Selected || !maps.Equal(sources.Items[2].Link.Params, map[string]string{"origin": "own"}) {
 				t.Fatal(show, sources)
 			}
 			assertText(t, sources, "12 skills · 5 model-invoked", "Counts not reported", "Hand-written", "On trial until 10 Dec", "Own skills", "20 skills · 14 model-invoked")
@@ -292,14 +292,16 @@ func TestNotReportingViews(t *testing.T) {
 	if got := overview.Blocks[1].Items[0]; !reflect.DeepEqual(got, row) {
 		t.Fatal(got)
 	}
-	stats := h.view(t, "host", url.Values{"name": {"host-a"}}).Blocks[0].Items
+	detail := h.view(t, "host", url.Values{"name": {"host-a"}})
+	assertText(t, detail.Blocks[len(detail.Blocks)-1], commit, version)
+	stats := detail.Blocks[0].Items
 	if got := stats[0]; got.Label != "Last report" || got.Value != "46 min ago" || got.Hint != "Not reporting" || got.Tone != "warn" {
 		t.Fatal(got)
 	}
-	if got := stats[1]; got.Label != "Synced" || got.Value != "abcdef0" || got.Hint != "Pending sync · "+commit {
+	if got := stats[1]; got.Label != "Synced" || got.Value != "abcdef0" || got.Hint != "Pending sync" {
 		t.Fatal(got)
 	}
-	if got := stats[4]; got.Label != "Fleet version" || got.Value != "7e1410a" || got.Hint != version {
+	if got := stats[4]; got.Label != "Fleet version" || got.Value != "7e1410a" || got.Hint != "" {
 		t.Fatal(got)
 	}
 	alerts, err := h.Alerts(t.Context())
@@ -370,7 +372,7 @@ func TestSkillsFiltersUseHubQueryAndCounts(t *testing.T) {
 			if h.calls.Load() != 1 {
 				t.Fatal("expected one hub read")
 			}
-			show, sources, rows := v.Blocks[0].Items, v.Blocks[1].Items, v.Blocks[2]
+			show, sources, rows := v.Blocks[0].Items, v.Blocks[2].Items, v.Blocks[1]
 			if sources[0].Meta != "12 skills · 5 model-invoked" || sources[1].Meta != "Counts not reported" {
 				t.Fatal(sources)
 			}
@@ -380,7 +382,7 @@ func TestSkillsFiltersUseHubQueryAndCounts(t *testing.T) {
 				}
 				return
 			}
-			if len(rows.Items) != 1 || rows.Items[0].Title != tc.row || sources[2].Meta != "20 skills · 14 model-invoked" || show[2].Badges[0].Text != "Showing" {
+			if len(rows.Items) != 1 || rows.Items[0].Title != tc.row || sources[2].Meta != "20 skills · 14 model-invoked" || !show[2].Selected {
 				t.Fatal(v)
 			}
 			for _, item := range show {
@@ -424,7 +426,7 @@ func TestSkillDetailKeepsSourceFilterAndMatchesFullID(t *testing.T) {
 				json.NewEncoder(w).Encode(data)
 			})
 			v := h.view(t, "skills", url.Values{tc.key: {tc.value}})
-			for _, row := range v.Blocks[2].Items {
+			for _, row := range v.Blocks[1].Items {
 				if row.Title != tc.name {
 					continue
 				}
@@ -663,7 +665,11 @@ func TestSkippedSyncShowsReason(t *testing.T) {
 	reason := "dirty checkout"
 	seen := data.Generated.Add(-time.Minute)
 	data.Hosts = []hostSummary{{Name: "openclaw", Seen: &seen, Skipped: &reason, Counts: &hostCounts{}, Disk: &disk{Total: 100, Free: 50}}}
-	row := (&Fleet{}).hostList(data).Items[0]
+	blocks, err := (&Fleet{}).overview(t.Context(), overviewResponse{hostsResponse: data})
+	if err != nil || blocks[0].Title != "Hosts" || blocks[1].Items[3].Hint != "1 host skipped sync" {
+		t.Fatal("skipped sync should put hosts first", err)
+	}
+	row := blocks[0].Items[0]
 	if !slices.Contains(row.Badges, badge("Sync skipped", "warn")) || !strings.Contains(row.Meta, "Uncommitted changes in the fleet checkout") {
 		t.Fatalf("got %+v", row)
 	}

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="preview-style-nonce" content="__PREVIEW_STYLE_NONCE__">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#18191b">
@@ -1528,6 +1528,15 @@ button.ops-tile { cursor:pointer; }
 .pv-blocks > * { grid-column: 1 / -1; min-width: 0; }
 .pv-blocks > .pv-half { grid-column: auto; }
 .pv-actions .btn, .pv-action .btn, .pv-action-list .btn { white-space: normal; overflow-wrap: anywhere; min-width: 0; max-width: 100%; }
+/* Let short filters share one row without squeezing their tap targets. */
+.pv-filters { justify-self: start; max-width: 100%; flex-wrap: wrap; }
+.pv-filters.seg .btn { flex: 1 0 auto; padding-inline: 10px; }
+.pv-filters .btn, .pv-actions .btn, .pv-action .btn, .pv-head .btn {
+  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+}
+@media (pointer: coarse) {
+  .pv-filters.seg .btn, .pv-actions .btn, .pv-action .btn { min-height: 44px; }
+}
 .pv-action { overflow-wrap: anywhere; }
 .pv-action-list { display: grid; gap: 8px; margin-top: 14px; }
 .pv-action-list .btn { justify-content: flex-start; text-align: left; }
@@ -1561,6 +1570,7 @@ button.ops-tile { cursor:pointer; }
   border-top: 1px solid var(--line); color: inherit; text-decoration: none; min-width: 0;
 }
 .pv-item:first-of-type { border-top: 0; }
+a.pv-item:active { background: var(--surface-3); }
 @media (hover: hover) and (pointer: fine) {
   a.pv-item:hover { background: var(--hover); }
 }
@@ -1627,7 +1637,18 @@ button.ops-tile { cursor:pointer; }
   .pv-line > :is(.pv-title, .pv-meta), .pv-main > :is(.pv-sub, .pv-badges, .pv-prog) { grid-column: 2; }
   .pv-meta { margin-left: 0; white-space: normal; overflow-wrap: anywhere; }
   .pv-head .seg { order: 3; width: 100%; min-width: 0; overflow-x: auto; }
-  .pv-head .seg .btn { flex: 1; min-height: 40px; }
+  .pv-head .seg .btn { flex: 1; min-height: 44px; min-width: max-content; padding-inline: 7px; }
+  .pv-filters { justify-self: stretch; }
+  .pv-filters.seg .btn { padding-inline: 6px; }
+  .pv-actions { margin-top: 0; }
+  .pv-actions .btn { flex: 1 1 auto; }
+  .pv-stats .tile .value { font-size: 1.125rem; }
+  .pv-stats .tile { padding: 10px 12px; }
+  a.pv-item { align-items: center; min-height: 44px; }
+  a.pv-item:not([target])::after {
+    content: ""; flex: none; width: 7px; height: 7px; margin-right: 3px;
+    transform: rotate(45deg); border: solid var(--text-3); border-width: 1.5px 1.5px 0 0;
+  }
   .pv-blocks { gap: var(--s3); }
   .pv-item { padding: 10px 12px; }
   .pv-card > h3 { padding: 12px; }
@@ -7334,6 +7355,14 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
     if (!b || typeof b !== "object") return null;
     switch (b.type) {
       case "stats": return statsBlock(b);
+      case "filters":
+        return h("div", { class: "seg pv-filters", role: "group", "aria-label": str(b.title) }, items(b, "items").map(function (it, i) {
+          var link = linkOf(it.link);
+          if (!link || link.external) return null;
+          return h("button", { class: "btn", type: "button", "data-fk": fk + "." + i,
+            "aria-pressed": it.selected ? "true" : "false", text: str(it.title),
+            onclick: function () { if (!it.selected) go(link.href); } });
+        }));
       case "list": return listBlock(b, fk);
       case "table": return tableBlock(b, fk);
       case "chart": return chartBlock(b, fk);
