@@ -185,6 +185,7 @@ func (p *Fleet) hosts(data hostsResponse) ([]plugin.Block, error) {
 
 var receiptStates = map[string]plugin.Badge{"done": badge("Done", "ok"), "working": badge("Working", "info"), "failed": badge("Failed", "crit")}
 var actionWords = map[string]string{
+	"sync_all": "Sync all", "sync_host": "Sync host", "restore_backup": "Restore copy",
 	"commit_checkout": "Commit and sync", "discard_checkout": "Discard and sync", "preview_source": "Preview source", "add_trial_source": "Add trial source", "edit_skill_file": "Edit skill file", "set_skill_mode": "Set skill mode", "end_trial": "End trial", "remove_source": "Remove source", "force_file": "Force file",
 	"proxy_set_strategy": "Change routing strategy", "proxy_set_account_routing": "Change account routing", "proxy_set_account_enabled": "Enable or disable account",
 	"proxy_refresh_account": "Renew access", "proxy_reset_cooldown": "Reset cooldown"}
@@ -309,6 +310,10 @@ func (p *Fleet) overview(ctx context.Context, data overviewResponse) ([]plugin.B
 	if len(skipped) > 0 {
 		blocks = append(blocks, notice("info", "Context cost not reported for "+strings.Join(skipped, ", ")))
 	}
+	return append(blocks, p.recentChanges(ctx, data)), nil
+}
+
+func (p *Fleet) recentChanges(ctx context.Context, data overviewResponse) plugin.Block {
 	recent := plugin.Block{Type: "list", Title: "Recent changes", Empty: "No dashboard changes yet"}
 	if data.Recent == nil {
 		recent.Empty = "Recent changes not reported"
@@ -337,7 +342,7 @@ func (p *Fleet) overview(ctx context.Context, data overviewResponse) ([]plugin.B
 		}
 		recent.Items = append(recent.Items, item)
 	}
-	return append(blocks, recent), nil
+	return recent
 }
 
 func (p *Fleet) recentAccountLabels(ctx context.Context, data overviewResponse) map[string]string {
@@ -448,6 +453,28 @@ func (p *Fleet) hostDetail(data hostResponse) ([]plugin.Block, error) {
 			blocks = append(blocks, notice("warn", plural(c.Broken, "broken link has", "broken links have")+" a missing target. Restore the target or correct the link on the host."))
 		}
 	}
+	blocks = append(blocks, p.reportTables(r)...)
+	if len(r.Requests) > 0 {
+		list := plugin.Block{Type: "list", Title: "Force requests"}
+		for _, req := range r.Requests {
+			list.Items = append(list.Items, plugin.Item{Title: p.clean(req.Item, 400), Subtitle: "Requested " + age(data.Generated, req.Requested), Badges: []plugin.Badge{p.enum(req.State, forceStates)}})
+		}
+		blocks = append(blocks, list)
+	}
+	var revisions []string
+	if h.Commit != nil && revisionSHA.MatchString(*h.Commit) {
+		revisions = append(revisions, "Synced  "+*h.Commit)
+	}
+	if h.Version != nil && revisionSHA.MatchString(*h.Version) {
+		revisions = append(revisions, "Fleet   "+*h.Version)
+	}
+	if len(revisions) > 0 {
+		blocks = append(blocks, plugin.Block{Type: "code", Title: "Full revisions", Text: strings.Join(revisions, "\n")})
+	}
+	return blocks, nil
+}
+
+func (p *Fleet) reportTables(r *report) []plugin.Block {
 	items := table("Needs attention", "Nothing needs attention", col("path", "Path"), plugin.Column{Key: "lines", Label: "Lines changed", Align: "right"}, col("harness", "Harness"), col("kind", "Kind"), col("state", "State"), col("detail", "Detail"))
 	if r.Items == nil {
 		items.Empty = "Attention items not reported"
@@ -473,25 +500,7 @@ func (p *Fleet) hostDetail(data hostResponse) ([]plugin.Block, error) {
 	for _, v := range r.Updates {
 		updates.Rows = append(updates.Rows, map[string]any{"component": p.word(v.Component), "installed": p.word(v.Installed), "latest": p.word(v.Latest), "apply": p.label(v.Apply, applyWords)})
 	}
-	blocks = append(blocks, items, providers, updates)
-	if len(r.Requests) > 0 {
-		list := plugin.Block{Type: "list", Title: "Force requests"}
-		for _, req := range r.Requests {
-			list.Items = append(list.Items, plugin.Item{Title: p.clean(req.Item, 400), Subtitle: "Requested " + age(data.Generated, req.Requested), Badges: []plugin.Badge{p.enum(req.State, forceStates)}})
-		}
-		blocks = append(blocks, list)
-	}
-	var revisions []string
-	if h.Commit != nil && revisionSHA.MatchString(*h.Commit) {
-		revisions = append(revisions, "Synced  "+*h.Commit)
-	}
-	if h.Version != nil && revisionSHA.MatchString(*h.Version) {
-		revisions = append(revisions, "Fleet   "+*h.Version)
-	}
-	if len(revisions) > 0 {
-		blocks = append(blocks, plugin.Block{Type: "code", Title: "Full revisions", Text: strings.Join(revisions, "\n")})
-	}
-	return blocks, nil
+	return []plugin.Block{items, providers, updates}
 }
 
 func (p *Fleet) forceActions(v *plugin.View, data hostResponse) {

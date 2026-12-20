@@ -44,19 +44,20 @@ type Block struct {
 
 // Item is shared by stats, list, filters and posters; each block admits its own fields.
 type Item struct {
-	Selected bool      `json:"selected,omitempty"`
-	Label    string    `json:"label,omitempty"`
-	Value    string    `json:"value,omitempty"`
-	Hint     string    `json:"hint,omitempty"`
-	Title    string    `json:"title,omitempty"`
-	Subtitle string    `json:"subtitle,omitempty"`
-	Meta     string    `json:"meta,omitempty"`
-	Tone     string    `json:"tone,omitempty"`
-	Image    string    `json:"image,omitempty"`
-	Progress *Progress `json:"progress,omitempty"`
-	Badges   []Badge   `json:"badges,omitempty"`
-	Badge    *Badge    `json:"badge,omitempty"`
-	Link     *Link     `json:"link,omitempty"`
+	Action   *ActionSpec `json:"action,omitempty"`
+	Selected bool        `json:"selected,omitempty"`
+	Label    string      `json:"label,omitempty"`
+	Value    string      `json:"value,omitempty"`
+	Hint     string      `json:"hint,omitempty"`
+	Title    string      `json:"title,omitempty"`
+	Subtitle string      `json:"subtitle,omitempty"`
+	Meta     string      `json:"meta,omitempty"`
+	Tone     string      `json:"tone,omitempty"`
+	Image    string      `json:"image,omitempty"`
+	Progress *Progress   `json:"progress,omitempty"`
+	Badges   []Badge     `json:"badges,omitempty"`
+	Badge    *Badge      `json:"badge,omitempty"`
+	Link     *Link       `json:"link,omitempty"`
 }
 type Progress struct {
 	Value float64 `json:"value"`
@@ -84,31 +85,34 @@ func toneOK(t string) bool {
 
 // ValidateView returns the exact compact JSON to send, bounded before serving.
 func ValidateView(v View, manifest Manifest) ([]byte, error) {
-	if len(v.Actions) > 50 {
-		return nil, errors.New("view exceeds 50 actions")
-	}
-	for _, a := range v.Actions {
-		if err := a.validatePresentation(); err != nil {
-			return nil, err
+	actions := 0
+	validateAction := func(a ActionSpec) error {
+		actions++
+		if actions > 50 {
+			return errors.New("view exceeds 50 actions")
 		}
-		found := false
+		if err := a.validatePresentation(); err != nil {
+			return err
+		}
 		for _, registered := range manifest.Actions {
 			if registered.ID != a.ID {
 				continue
 			}
 			if !a.matches(registered) {
-				return nil, errors.New("action specification differs from manifest")
+				return errors.New("action specification differs from manifest")
 			}
 			for _, f := range a.Fields {
 				if _, preset := a.Values[f.Key]; f.Hidden && !preset {
-					return nil, errors.New("hidden action fields need a preset")
+					return errors.New("hidden action fields need a preset")
 				}
 			}
-			found = true
-			break
+			return nil
 		}
-		if !found {
-			return nil, errors.New("unknown view action")
+		return errors.New("unknown view action")
+	}
+	for _, a := range v.Actions {
+		if err := validateAction(a); err != nil {
+			return nil, err
 		}
 	}
 	count := 0
@@ -147,6 +151,19 @@ func ValidateView(v View, manifest Manifest) ([]byte, error) {
 			case "stats", "list", "posters", "filters":
 				selected := 0
 				for _, i := range b.Items {
+					if i.Action != nil {
+						if b.Type != "list" {
+							return errors.New("item actions require a list")
+						}
+						for _, f := range i.Action.Fields {
+							if !f.Hidden || f.Type == Textarea {
+								return errors.New("list actions only accept hidden presets")
+							}
+						}
+						if err := validateAction(*i.Action); err != nil {
+							return err
+						}
+					}
 					if i.Selected {
 						selected++
 					}

@@ -13,6 +13,8 @@ import (
 // ActionSpec is compiled into a plugin; callers cannot select an upstream path.
 // Operator actions require the operator credential or a signed-in browser session with CSRF.
 type ActionSpec struct {
+	// Direct opts an idempotent operation into one-tap submission.
+	Direct         bool           `json:"direct,omitempty"`
 	Destructive    bool           `json:"destructive,omitempty"`
 	Confirm        string         `json:"confirm,omitempty"`
 	Values         map[string]any `json:"values,omitempty"`
@@ -28,6 +30,9 @@ type ActionSpec struct {
 }
 
 func (a ActionSpec) validatePresentation() error {
+	if a.Direct && (!a.Operator || a.Destructive || a.Confirm != "" || a.Submit != "" || a.Result != "toast") {
+		return errors.New("direct actions require a non-destructive operator toast with no confirmation sheet")
+	}
 	if strings.TrimSpace(a.Label) == "" || strings.ContainsAny(a.Label+a.Submit+a.Confirm, "<>") || utf8.RuneCountInString(a.Confirm) > 300 || utf8.RuneCountInString(a.Submit) > 40 {
 		return errors.New("invalid action label or confirmation")
 	}
@@ -36,6 +41,9 @@ func (a ActionSpec) validatePresentation() error {
 	}
 	presets := 0
 	for _, f := range a.Fields {
+		if a.Direct && !f.Hidden {
+			return errors.New("direct actions only accept hidden presets")
+		}
 		if f.Default != nil && !validActionValue(f, f.Default) {
 			return errors.New("invalid action default")
 		}
@@ -61,7 +69,7 @@ func validActionValue(f Field, v any) bool {
 }
 
 func (a ActionSpec) matches(registered ActionSpec) bool {
-	return a.Operator == registered.Operator && a.Destructive == registered.Destructive &&
+	return a.Operator == registered.Operator && a.Destructive == registered.Destructive && a.Direct == registered.Direct &&
 		a.TimeoutSeconds == registered.TimeoutSeconds && a.Result == registered.Result &&
 		slices.EqualFunc(a.Fields, registered.Fields, func(a, b Field) bool {
 			a.Default, b.Default = nil, nil

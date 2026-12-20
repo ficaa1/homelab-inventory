@@ -25,6 +25,7 @@ import (
 )
 
 var skillID = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,200}$`)
+var backupID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 func field(key, label string, t plugin.FieldType) plugin.Field {
 	return plugin.Field{Key: key, Label: label, Type: t, Required: true}
@@ -53,9 +54,14 @@ func fleetActions() []plugin.ActionSpec {
 	preview.Result, preview.Submit, preview.TimeoutSeconds = "view", "Preview", 20
 	edit := action("edit_skill_file", "Edit file", false, hidden("skill", "Skill"), hidden("path", "File"), hidden("sha256", "File version"),
 		field("content", "Content", plugin.Textarea))
-	edit.Submit = "Save"
+	edit.Submit = "Publish"
+	syncHost := action("sync_host", "Sync now", false, hidden("host", "Host"))
+	syncAll := action("sync_all", "Sync all", false)
+	syncHost.Direct, syncAll.Direct = true, true
 	return []plugin.ActionSpec{
 		preview,
+		syncHost, syncAll,
+		action("restore_backup", "Restore copy", true, hidden("host", "Host"), hidden("backup", "Backup")),
 		action("add_trial_source", "Start trial", false, field("url", "Link", plugin.URL),
 			plugin.Field{Key: "name", Label: "Source name", Type: plugin.Text, Help: "Leave empty to name it after the skill or repository."},
 			plugin.Field{Key: "hosts", Label: "Hosts", Type: plugin.Text, Help: "Comma-separated host names. Leave empty for every host."},
@@ -70,14 +76,23 @@ func fleetActions() []plugin.ActionSpec {
 	}
 }
 
-// Only copy complete, unchanged identifiers into a request. Display text may be shortened.
 func (p *Fleet) offer(v *plugin.View, id, label, confirm string, presets, defaults plugin.Config) {
-	if p.operatorToken == "" || len(v.Actions) >= 50 {
+	if len(v.Actions) >= 50 {
 		return
+	}
+	if a := p.offerAction(id, label, confirm, presets, defaults); a != nil {
+		v.Actions = append(v.Actions, *a)
+	}
+}
+
+// Only copy complete, unchanged identifiers into a request. Display text may be shortened.
+func (p *Fleet) offerAction(id, label, confirm string, presets, defaults plugin.Config) *plugin.ActionSpec {
+	if p.operatorToken == "" {
+		return nil
 	}
 	for _, value := range presets {
 		if s, ok := value.(string); ok && (s == "" || s != p.clean(s, 512)) {
-			return
+			return nil
 		}
 	}
 	for _, a := range p.Manifest().Actions {
@@ -94,9 +109,9 @@ func (p *Fleet) offer(v *plugin.View, id, label, confirm string, presets, defaul
 				a.Fields[i].Default = d
 			}
 		}
-		v.Actions = append(v.Actions, a)
-		return
+		return &a
 	}
+	return nil
 }
 
 func csv(s string) []string {
@@ -138,6 +153,15 @@ func actionParams(id string, in plugin.Config) (plugin.Config, error) {
 	params := maps.Clone(in)
 	get := func(k string) string { v, _ := params[k].(string); return v }
 	switch id {
+	case "sync_all":
+		return plugin.Config{}, nil
+	case "sync_host", "restore_backup":
+		if !hostID.MatchString(get("host")) {
+			return nil, badField("host", "Choose a host from Hosts.")
+		}
+		if id == "restore_backup" && !backupID.MatchString(get("backup")) {
+			return nil, badField("backup", "Choose a backup from the host.")
+		}
 	case "preview_source", "add_trial_source":
 		link, err := sourceLink(get("url"))
 		if err != nil {

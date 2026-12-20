@@ -29,6 +29,13 @@ func (p *Fleet) Alerts(ctx context.Context) ([]plugin.Alert, error) {
 	}
 	for _, h := range data.Hosts {
 		name := p.word(h.Name)
+		if h.DeploymentState == "failed" {
+			summary := name + " failed to sync"
+			if h.DeploymentError != "" {
+				summary = join(summary, p.clean(h.DeploymentError, 200))
+			}
+			add("sync_failed", name, "warning", summary)
+		}
 		if h.stale(data.hostEnvelope) {
 			summary := name + " has never reported"
 			if h.Seen != nil {

@@ -245,7 +245,7 @@ func (p *Fleet) skillFiles(ctx context.Context, v *plugin.View, id, path string,
 		// Saving a redacted copy would write the placeholder into the file. A
 		// blank file can't be a required field's default.
 		if f.Editable && text == *f.Content && strings.TrimSpace(text) != "" && len(text) <= maxEdit && f.SHA256 != nil && fileHash.MatchString(*f.SHA256) && skillFile(f.Path) && !strings.Contains(id, "/") {
-			p.offer(v, "edit_skill_file", "Edit "+p.clean(f.Path, 80), "Saving commits the file to the fleet repository. Hosts get the change at their next sync.",
+			p.offer(v, "edit_skill_file", "Edit "+p.clean(f.Path, 80), "Publish this file to Fleet. Hosts get the change at their next sync.",
 				plugin.Config{"skill": id, "path": f.Path, "sha256": *f.SHA256}, plugin.Config{"content": text})
 		}
 	}

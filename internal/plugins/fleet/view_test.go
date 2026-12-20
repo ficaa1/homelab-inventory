@@ -31,7 +31,7 @@ func assertText(t *testing.T, v any, parts ...string) {
 func TestManifestAndViews(t *testing.T) {
 	h := fixtureHub(t)
 	m := h.Manifest()
-	if m.ID != "fleet" || m.Version != "1" || m.Name != "Fleet" || m.Tab.Icon != "grid" || len(m.Actions) != 16 {
+	if m.ID != "fleet" || m.Version != "1" || m.Name != "Fleet" || m.Tab.Icon != "grid" || len(m.Actions) != 19 {
 		t.Fatal(m)
 	}
 	var names []string

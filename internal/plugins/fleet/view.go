@@ -25,14 +25,21 @@ func (p *Fleet) View(ctx context.Context, name string, params url.Values) (plugi
 		v.Title = "Overview"
 		var data overviewResponse
 		err = p.get(ctx, "overview", p.readToken, &data)
-		if err == nil {
+		if err == nil && data.hasDeployments() {
+			err = p.deploymentList(&v, data.hostsResponse)
+			if err == nil {
+				v.Blocks = append(v.Blocks, p.recentChanges(ctx, data))
+			}
+		} else if err == nil {
 			v.Blocks, err = p.overview(ctx, data)
 		}
 	case "hosts":
 		v.Title = "Hosts"
 		var data hostsResponse
 		err = p.get(ctx, "hosts", p.readToken, &data)
-		if err == nil {
+		if err == nil && data.hasDeployments() {
+			err = p.deploymentList(&v, data)
+		} else if err == nil {
 			v.Blocks, err = p.hosts(data)
 		}
 	case "host":
@@ -47,6 +54,12 @@ func (p *Fleet) View(ctx context.Context, name string, params url.Values) (plugi
 		if he, ok := err.(*hubError); ok && he.status == 404 {
 			v.Blocks = []plugin.Block{notice("info", "No host named "+p.word(host)+" reports to this hub.")}
 			err = nil
+		} else if err == nil && data.Host.DeploymentState != "" {
+			if data.Host.Name != host || p.word(host) != host || !data.Policy.complete() {
+				return v, errResponse
+			}
+			v.Title = host
+			err = p.deploymentHost(ctx, &v, data, params)
 		} else if err == nil {
 			v.Title = p.word(data.Host.Name)
 			v.Blocks, err = p.hostDetail(data)

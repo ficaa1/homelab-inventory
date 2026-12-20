@@ -23,9 +23,9 @@ the clear, so use it only on a network you control. **Test** reports which one i
 
 | View | Shows |
 | --- | --- |
-| Overview | Host count, attention items, trials past their end date or ending within the hub's policy window, the model-invoked context cost per host, and a list of hosts with their status |
-| Hosts | One row per host: last report, drift, broken links, refused changes, updates, pending changes, free disk |
-| Host | One host's items that need attention, its provider mapping, its updates and its force requests |
+| Overview | One row per host with sync status, skill count and last report, plus disk warnings and recent dashboard changes |
+| Hosts | Host list with sync controls and separate disk warnings |
+| Host | Sync status, installed skills, backups, technical details and recent activity |
 | Skills | Every skill with its source, mode, trial and per-host usage. Filter by source, origin or mode. Actions: add a trial source from a link, remove the source you filtered by |
 | Source preview | What a link would add, before anything is installed: the source name, the repository, its skills, and the full `SKILL.md` when the link is one skill. Warns about a taken name and skill names already in the fleet. Actions: start the trial |
 | Trials | One section per trial source with its decision table and end date |
@@ -35,10 +35,22 @@ the clear, so use it only on a network you control. **Test** reports which one i
 | Sign-in | The state and expiry of a proxy sign-in session. Finish a waiting session by pasting the full redirect address |
 | Usage | Planned. Tokens and cost per day and model, quota, and usage per host |
 
+On a hub that deploys snapshots, tap **Sync all** at the top or **Sync now** beside a
+host. One tap requests a sync, including after a failure. The hub acknowledges the request
+first. The host checks in and reports the result separately. The view refreshes every five
+seconds while a host is updating. Without an operator token the view explains how to enable actions.
+
+Tap a host to see its recent activity. **Installed skills** opens the skills last reported
+on that host. **Instructions** and **Settings** show managed paths, their harness and
+verification state. In **Backups**, choose **Restore copy** beside a saved file and confirm the
+path and time. The host recovers the file to a separate folder and leaves the installed file
+in place. **Technical details** shows snapshot IDs, disk space, Fleet version, context cost,
+file issues, providers and component updates.
+
 On **Skills**, a source containing one skill opens that skill directly. Selecting a bundle
 or mode puts matching skills first. Tap **Skills** again to clear all filters.
 
-A host with a blocked sync shows the affected files and available actions above its stats.
+On older hubs using Git checkouts, a host with a blocked sync shows the affected files and available actions above its stats.
 Review the changes, then confirm **Commit & sync** to publish them to the fleet or
 **Discard & sync** to lose those local edits. See [Resolving a blocked sync](#resolving-a-blocked-sync).
 
@@ -54,7 +66,7 @@ with skills already in the fleet can't start a trial; link the other skills one 
 
 The Skill view lists a skill's files and shows one of them, `SKILL.md` first. Own skills show what
 is on `main` in the fleet repository; third-party skills show the hub's copy of their source.
-Text files of own skills up to 100 KiB have an **Edit** action. Saving commits the file through
+Text files of own skills up to 100 KiB have an **Edit** action. **Publish** commits the file through
 the hub, and hosts pick it up at their next sync. The hub refuses a save when the file changed
 since you opened it, or when `SKILL.md` no longer parses or renames the skill. Closing the sheet
 keeps your unsent edit until the page reloads.
@@ -64,6 +76,7 @@ keeps your unsent edit until the page reloads.
 | Rule | Severity | When |
 | --- | --- | --- |
 | `fleet.host_stale` | warning | A host hasn't reported for longer than the hub's `stale_after_seconds`, or never reported and its profile is older than that or has an unknown age |
+| `fleet.sync_failed` | warning | The hub reports a failed deployment for the host |
 | `fleet.drift` | warning | A host has drift or broken links |
 | `fleet.refused` | warning | A host refused a change because the file drifted |
 | `fleet.trial_due` | info | A trial passed its end date and is still a trial. The summary says how many skills are undecided |
@@ -171,7 +184,10 @@ copy based on state and error code. `field` is set when one request field caused
   counts as stale only once `stale_after_seconds` have passed since then. It is `null` if unknown,
   and then a host that never reported counts as stale at once.
 - `last_seen_at`, `fleet_version` and `synced_commit` are `null` if the host never reported.
-- A host shows as **Not reporting** when its last report is more than 30 minutes old (two sync
+- Snapshot deployments add `deployment_state` (`synced`, `updating`, `available`, `failed` or
+  `offline`), a sanitized `deployment_error`, `desired_snapshot` and `applied_snapshot` SHA-256
+  identifiers, and `skill_count`. The hub supplies the state independently of disk health.
+- On older hubs, a host shows as **Not reporting** when its last report is more than 30 minutes old (two sync
   intervals) and the hub's stale threshold has yet to pass, while alerts still use `stale_after_seconds`.
 - `counts` is `null` if the host never reported.
   - `drift`: files that changed since fleet wrote them.
@@ -182,7 +198,7 @@ copy based on state and error code. `field` is set when one request field caused
   - `updates`: components with a newer version available.
 - `disk` describes the filesystem that holds the host's home, and is `null` if not reported.
 - `context_cost` has one entry per harness on the host, and is `null` if not reported.
-- A host is pending when `synced_commit` differs from the hub's `repo_head`.
+- Only hosts without `deployment_state` use a difference between `synced_commit` and `repo_head` to indicate pending sync.
 
 **Policy.** The hub sends these fleet thresholds:
 
@@ -287,6 +303,10 @@ One host's last report. `report` is `null` if the host never reported.
 }
 ```
 
+- Snapshot reports list `managed_files` with `harness`, `kind` (`instruction` or `setting`),
+  relative `path` and `state`. The host reports `verified` after a successful sync.
+- Snapshot reports add `backups` with `id`, `path` and `created_at`, and `activity` with `at` and
+  `summary`. The dashboard groups the 200 most recent backups into pages of 40.
 - `items` lists only items that need attention. `ok_count` counts the rest.
 - `kind`: `skill`, `instruction`, `setting` or `link`.
 - `path` is relative to the harness home. It is never absolute.
@@ -658,6 +678,9 @@ Content-Type: application/json
 | `set_skill_mode` | `skill` (skill ID), `mode` (`model`, `user` or `exclude`) | `not_editable` for own skills |
 | `end_trial` | `source`, `undecided` (`user`, `exclude` or `suggestion`) | the source isn't on trial |
 | `remove_source` | `source` | `not_editable` when `removable` is false |
+| `sync_host` | `host` | unknown host |
+| `sync_all` | `{}` | no parameters accepted |
+| `restore_backup` | `host`, `backup` from a reported backup ID (32 lowercase hex characters) | unknown host or backup |
 | `commit_checkout`, `discard_checkout` | `host`, `live_sha256` from `report.checkout.sha256` | missing, changed or stale review, or another request is pending |
 | `force_file` | `host`, `item` (item ID), `live_sha256` (the hash the dashboard showed) | the item isn't `forceable`, or its live hash changed |
 | `proxy_set_strategy` | `strategy`, `etag` | the routing changed since `etag` |

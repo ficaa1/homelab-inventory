@@ -122,7 +122,7 @@ is the union of these types:
 | --- | --- |
 | `stats` | `items`: label, value, hint, tone |
 | `filters` | title and up to eight items with a title and internal link. Exactly one item has `selected: true` |
-| `list` | title, empty; `items`: title, subtitle, meta, tone, image, progress, badges, link |
+| `list` | title, empty; `items`: title, subtitle, meta, tone, image, progress, badges, link, action |
 | `table` | title, empty, columns, rows |
 | `posters` | title, empty; `items`: title, subtitle, image, badge, progress, link |
 | `chart` | title, unit, empty; series: name, tone, points |
@@ -189,6 +189,17 @@ fixed values as text and editable defaults in inputs. It sends all supplied
 values, including presets, to `POST /plugins/{id}/actions/{action}` with
 `{"confirmed":true,"values":{...}}`. Presets describe the UI. Validate object
 permissions and preconditions again in the plugin or upstream service.
+
+Set `Item.Action` on a list row to put its button beside the object it changes.
+The row link and button have separate tap targets. List actions accept only hidden
+presets and count toward the same 50-action limit as the view's buttons.
+
+Reserve `Direct: true` for idempotent requests such as running a sync. The button
+tap confirms the request immediately. The manifest must opt in and the offered
+action must match. Only non-destructive operator actions with `Result: "toast"`,
+no confirmation or submit text, and no editable inputs qualify. These actions
+use the same authenticated POST, CSRF check and pending-request guard as a sheet.
+The dashboard places a single direct view action in the header.
 
 Action fields also accept `textarea` (`plugin.Textarea`), a multi-line editor
 for text such as a file. Its default may contain angle brackets, and it can't be

@@ -159,7 +159,7 @@ func TestSkillFilesAndEditOffer(t *testing.T) {
 			edit = &v.Actions[i]
 		}
 	}
-	if edit == nil || edit.Label != "Edit SKILL.md" || edit.Submit != "Save" || edit.Values["path"] != "SKILL.md" || edit.Values["skill"] != "read-notes" ||
+	if edit == nil || edit.Label != "Edit SKILL.md" || edit.Submit != "Publish" || edit.Values["path"] != "SKILL.md" || edit.Values["skill"] != "read-notes" ||
 		edit.Values["sha256"] != strings.Repeat("ab", 32) || edit.Fields[3].Default != skill {
 		t.Fatal("own skills should offer an edit of the shown version", edit)
 	}

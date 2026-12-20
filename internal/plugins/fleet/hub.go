@@ -27,7 +27,7 @@ type Fleet struct {
 
 func (*Fleet) Manifest() plugin.Manifest {
 	return plugin.Manifest{
-		ID: "fleet", Name: "Fleet", Version: "1", Description: "Hosts, drift, skills, trials and proxy accounts from a fleet hub.",
+		ID: "fleet", Name: "Fleet", Version: "1", Description: "Host sync, backups, skills, trials and proxy accounts from a Fleet hub.",
 		Actions: append(fleetActions(), proxyActions()...),
 		Settings: []plugin.Field{
 			{Key: "hub_url", Label: "Hub URL", Type: plugin.URL, Required: true, Placeholder: "https://hub.example.lan:8790", Help: "The hub's base URL, without /v1."},

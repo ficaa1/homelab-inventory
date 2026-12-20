@@ -61,6 +61,12 @@ function api(path) {
 }
 function load() { setRefreshError(''); }
 function operatorWrite(path, method, body) {
+  if (path === '/plugins/fleet/actions/sync_host') {
+    assert.equal(method, 'POST');
+    assert.deepEqual(body, {confirmed: true, values: {host:'host-a'}});
+    submits++;
+    return response;
+  }
   assert.equal(path, '/plugins/fleet/actions/run');
   assert.equal(method, 'POST');
   assert.deepEqual(body, {confirmed: true, values: {mode: 'user', enabled: false, count: 3, callback: 'synthetic'}});
@@ -68,9 +74,9 @@ function operatorWrite(path, method, body) {
   return response;
 }
 function flat(el) { return [el, ...(el.kids || []).filter(Boolean).flatMap(flat)]; }
-const {openPluginAction, pluginActionBar, setRefreshError, fetchPluginView, mediaSections} = eval(
+const {openPluginAction, pluginActionBar, pluginActionButton, pluginQuickError, setRefreshError, fetchPluginView, mediaSections} = eval(
   '(() => {' + source + dashboardRefresh + pluginRefresh + media +
-  '\nreturn {openPluginAction, pluginActionBar, setRefreshError, fetchPluginView, mediaSections};})()');
+  '\nreturn {openPluginAction, pluginActionBar, pluginActionButton, pluginQuickError, setRefreshError, fetchPluginView, mediaSections};})()');
 const settle = () => new Promise(setImmediate);
 
 (async () => {
@@ -203,6 +209,37 @@ const settle = () => new Promise(setImmediate);
   assert.equal(drawerParent.focus.kids[0], 'Overwrite renamed file');
   const mixed = pluginActionBar(pv, [overwrites[0], {...action, destructive: false}, ...overwrites.slice(1, 3)]);
   assert.deepEqual(mixed.kids.map(button => button.kids[0]), ['Change mode', 'All actions (4)']);
+
+  closeDrawer();
+  const quick = {id:'sync_host', label:'Sync now', operator:true, direct:true, result:'toast',
+    fields:[{key:'host', hidden:true}], values:{host:'host-a'}};
+  const sync = pluginActionButton(pv, quick, 'sync-host-a');
+  const before = submits;
+  pluginBody.kids = [sync, pluginQuickError(pv, quick)];
+  response = new Promise((resolve, fail) => { reject = fail; });
+  sync.onclick();
+  sync.onclick();
+  assert.equal(submits, before+1);
+  assert.equal(drawerOpen, false);
+  assert.equal(sync.disabled, true);
+  const afterPoll = pluginQuickError(pv, quick);
+  pluginBody.kids = [sync, afterPoll];
+  reject(new Error('Please retry'));
+  await settle();
+  assert.equal(sync.disabled, false);
+  assert.equal(afterPoll.textContent, 'Please retry');
+  response = Promise.resolve({title:'Requested sync', blocks:[{type:'notice', text:'Pending on host-a'}]});
+  sync.onclick();
+  await settle();
+  assert.equal(submits, before+2);
+  assert.equal(afterPoll.textContent, '');
+  assert.deepEqual(notification, ['Requested sync', {kind:'ok', sub:'Pending on host-a'}]);
+  // Even malformed data must not skip the sheet for a destructive action.
+  openPluginAction(pv, {...quick, destructive:true}, sync);
+  assert.equal(submits, before+2);
+  assert.equal(drawerOpen, true);
+  assert(focused.kids.includes('Cancel'));
+  closeDrawer();
 
   plugins.archive = {tab: {views: [{name: 'status'}, {name: 'library', hidden: true}]}};
   plugins.media = {tab: {views: [{name: 'library', title: 'Library'}, {name: 'detail', hidden: true}]}};

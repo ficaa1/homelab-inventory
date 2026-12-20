@@ -1554,6 +1554,20 @@ button.ops-tile { cursor:pointer; }
   white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2;
 }
 .pv-action [role=alert]:empty { display: none; }
+.pv-quick { margin-inline-start: auto; }
+.pv-quick .btn, .pv-row > .btn { min-height: 44px; min-width: 44px; user-select: none; -webkit-user-select: none; }
+.pv-quick-error { color: var(--crit); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.pv-quick-error:empty { display: none; }
+.pv-row { display: flex; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); }
+.pv-row:first-of-type { border-top: 0; }
+.pv-row > .pv-item { flex: 1; align-items: center; border: 0; min-height: 52px; }
+.pv-row > .btn { margin: 8px 12px 8px 0; max-width: 45%; white-space: normal; overflow-wrap: anywhere; }
+.pv-row > .pv-quick-error { width: 100%; padding: 0 12px 10px; }
+.pv-row .pv-main { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
+.pv-row .pv-main .pv-line { display: flex; align-items: center; }
+.pv-row .pv-main .pv-sub { width: 100%; order: 2; font-variant-numeric: tabular-nums; }
+.pv-row .pv-badges { margin-top: 0; }
+.pv-row .pv-badges .pill { white-space: normal; overflow-wrap: anywhere; }
 .pv-blocks .kpis, .pv-blocks .banner { margin-bottom: 0; }
 .tile .value.info { color: var(--info); }
 .tile .value.muted { color: var(--text-3); }
@@ -1569,7 +1583,7 @@ button.ops-tile { cursor:pointer; }
   display: flex; gap: 12px; align-items: flex-start; padding: 12px 16px;
   border-top: 1px solid var(--line); color: inherit; text-decoration: none; min-width: 0;
 }
-.pv-item:first-of-type { border-top: 0; }
+.pv-item:first-child, .pv-card > h3 + .pv-item { border-top: 0; }
 a.pv-item:active { background: var(--surface-3); }
 @media (hover: hover) and (pointer: fine) {
   a.pv-item:hover { background: var(--hover); }
@@ -1636,6 +1650,9 @@ a.pv-item:active { background: var(--surface-3); }
   .pv-glyph { margin-inline-end: 8px; align-self: baseline; }
   .pv-line > :is(.pv-title, .pv-meta), .pv-main > :is(.pv-sub, .pv-badges, .pv-prog) { grid-column: 2; }
   .pv-meta { margin-left: 0; white-space: normal; overflow-wrap: anywhere; }
+  .pv-main.pv-count { display: block; }
+  .pv-count .pv-line { display: flex; align-items: center; }
+  .pv-count .pv-meta { margin-left: auto; }
   .pv-head .seg { order: 3; width: 100%; min-width: 0; overflow-x: auto; }
   .pv-head .seg .btn { flex: 1; min-height: 44px; min-width: max-content; padding-inline: 7px; }
   .pv-filters { justify-self: stretch; }
@@ -7056,6 +7073,30 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
     });
   }
 
+  function sendPluginAction(page, action, values) {
+    var key = pluginActionKey(page.plugin, action);
+    pluginActionsPending.add(key);
+    syncPluginActionButtons(key);
+    return (action.operator ? operatorWrite : write)("/plugins/" + encodeURIComponent(page.plugin) + "/actions/" + encodeURIComponent(action.id),
+      "POST", {confirmed: true, values: values}).finally(function () {
+      pluginActionsPending.delete(key);
+      syncPluginActionButtons(key);
+    });
+  }
+
+  function pluginActionToast(result) {
+    var first = (result.blocks || []).find(function (b) { return b.type === "notice"; });
+    if (toastPersistent) announce(result.title);
+    else toast(result.title, {kind: "ok", sub: first && first.text});
+    fetchPluginView(result.title);
+  }
+
+  function pluginQuickError(page, action) {
+    var key = pluginActionKey(page.plugin, action);
+    return h("div", {class: "pv-quick-error", role: "alert", "data-error-key": key,
+      text: page.actionErrors && page.actionErrors.get(key)});
+  }
+
   function pluginActionButton(page, action, focusKey, listStatus) {
     var key = pluginActionKey(page.plugin, action), pending = pluginActionsPending.has(key);
     var button = h("button", {class: "btn", type: "button", "data-fk": focusKey,
@@ -7130,6 +7171,27 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
   function openPluginAction(page, a, opener) {
     var key = pluginActionKey(page.plugin, a);
     if (pv !== page || pluginActionsPending.has(key)) return;
+    if (a.direct && a.operator && a.result === "toast" && !a.destructive && !a.confirm &&
+        (a.fields || []).every(function (f) { return f.hidden && Object.prototype.hasOwnProperty.call(a.values || {}, f.key); })) {
+      // The tap is the confirmation for a registered, idempotent operation.
+      // Resolve the inline error by key in case a poll replaced the button.
+      function report(message) {
+        if (pv !== page) return;
+        if (!page.actionErrors) page.actionErrors = new Map();
+        if (message) page.actionErrors.set(key, message);
+        else page.actionErrors.delete(key);
+        $("plugin-body").querySelectorAll("[data-error-key]").forEach(function (el) {
+          if (el.getAttribute("data-error-key") === key) el.textContent = message;
+        });
+      }
+      report("");
+      sendPluginAction(page, a, a.values || {}).then(function (result) {
+        if (pv === page) pluginActionToast(result);
+      }, function (err) {
+        if (!err.canceled) report(err.message || "Could not apply the change. Try again.");
+      });
+      return;
+    }
     var presets = a.values || {}, controls = [], errors = Object.create(null);
     var fields = h("div", {class: "form pv-action-fields"}, [h("h3", {text: a.label})]);
     var form = h("form", {class: "pv-action"}, [fields]);
@@ -7206,24 +7268,15 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
         if (f.type === "secret") input.value = "";
       });
       status.textContent = "";
-      pluginActionsPending.add(key);
-      syncPluginActionButtons(key);
       submit.disabled = true;
       // Text typed while saving would not be sent, and the sheet closes on success.
       controls.forEach(function (c) { if (c.field.type === "textarea") c.input.readOnly = true; });
       submit.textContent = "Working…";
-      (a.operator ? operatorWrite : write)("/plugins/" + encodeURIComponent(page.plugin) + "/actions/" + encodeURIComponent(a.id),
-        "POST", {confirmed: true, values: values}).finally(function () {
-        pluginActionsPending.delete(key);
-        syncPluginActionButtons(key);
-      }).then(function (result) {
+      sendPluginAction(page, a, values).then(function (result) {
         if (drawerExists(sheetID) && drawerIsOpen()) closeDrawer();
         if (pv !== page) return;
         if (a.result === "toast") {
-          var first = (result.blocks || []).find(function (b) { return b.type === "notice"; });
-          if (toastPersistent) announce(result.title);
-          else toast(result.title, {kind: "ok", sub: first && first.text});
-          fetchPluginView(result.title);
+          pluginActionToast(result);
         } else {
           if (pv.ctrl) pv.ctrl.abort();
           pv.ctrl = null;
@@ -7282,6 +7335,12 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
       if (err) stamp = "Refresh failed · showing " + new Date(when).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       stampNode = h("span", { class: "pv-stamp" + (err ? " stale" : ""), title: new Date(when).toLocaleString() + (every ? " · refreshes every " + Math.round(every / 1000) + " s" : "") }, [stamp]);
     }
+    var quick = v && v.actions && v.actions.length === 1 && v.actions[0].direct ? v.actions[0] : null;
+    if (quick) {
+      var trigger = pluginActionButton(pv, quick, "action-" + quick.id);
+      trigger.classList.add("primary");
+      stampNode = h("div", {class: "pv-quick"}, [trigger]);
+    }
     if (currentTab) head = head.concat(pluginHead(pv.plugin, pv.view, stampNode, null, title));
     else head.push(h("div", { class: "pv-head" }, [h("h1", { text: title }), stampNode]));
 
@@ -7298,7 +7357,8 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
       var blocks = Array.isArray(v.blocks) ? v.blocks : [];
       body = h("div", { class: "pv-blocks" });
       if (v.title && inTab && (pv.actionResult || (pv.params && currentTab.title !== v.title))) body.appendChild(h("h2", {text: v.title}));
-      if (v.actions && v.actions.length) body.appendChild(pluginActionBar(pv, v.actions));
+      if (quick) body.appendChild(pluginQuickError(pv, quick));
+      else if (v.actions && v.actions.length) body.appendChild(pluginActionBar(pv, v.actions));
 
       if (err) body.appendChild(notice("warn", "Could not refresh: " + err.message + ". Showing the last view that loaded."));
       if (!blocks.length) body.appendChild(stateBox("Nothing to show yet", name + " returned an empty view."));
@@ -7471,7 +7531,16 @@ tbody tr.clickable:active, summary:active { background: var(--surface-3); }
         str(it.subtitle) ? h("div", { class: "pv-sub", title: str(it.subtitle), text: str(it.subtitle) }) : null,
         badges.length ? h("div", { class: "pv-badges" }, badges.map(function (x) { return pill(str(x.text), x.tone); })) : null,
         prog ? h("div", { class: "pv-prog" }, [prog.track, prog.label ? h("span", { class: "pl", "aria-hidden": "true", text: prog.label }) : null]) : null]);
-      card.appendChild(wrapLink(link, "pv-item", [img || it.image ? h("div", { class: "pv-thumb" }, [img]) : null, main], fk + "." + i));
+      if (link && !link.external && /^\d+$/.test(str(it.meta)) && !it.subtitle && !badges.length && !prog) {
+        main.classList.add("pv-count");
+      }
+      var row = wrapLink(link, "pv-item", [img || it.image ? h("div", { class: "pv-thumb" }, [img]) : null, main], fk + "." + i);
+      if (it.action) {
+        var control = pluginActionButton(pv, it.action, pluginActionKey(pv.plugin, it.action));
+        control.setAttribute("aria-label", it.action.label + " · " + str(it.title));
+        row = h("div", {class: "pv-row"}, [row, control, it.action.direct ? pluginQuickError(pv, it.action) : null]);
+      }
+      card.appendChild(row);
     });
     return card;
   }

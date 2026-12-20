@@ -29,15 +29,20 @@ type contextCost struct {
 	Tokens  int `json:"tokens_estimate"`
 }
 type hostSummary struct {
-	Name         string
-	ProfileSince *time.Time `json:"profile_since"`
-	Version      *string    `json:"fleet_version"`
-	Seen         *time.Time `json:"last_seen_at"`
-	Commit       *string    `json:"synced_commit"`
-	Skipped      *string    `json:"sync_skipped"`
-	Counts       *hostCounts
-	Disk         *disk
-	Cost         []contextCost `json:"context_cost"`
+	DeploymentState string `json:"deployment_state"`
+	DeploymentError string `json:"deployment_error"`
+	Desired         string `json:"desired_snapshot"`
+	Applied         string `json:"applied_snapshot"`
+	SkillCount      *int   `json:"skill_count"`
+	Name            string
+	ProfileSince    *time.Time `json:"profile_since"`
+	Version         *string    `json:"fleet_version"`
+	Seen            *time.Time `json:"last_seen_at"`
+	Commit          *string    `json:"synced_commit"`
+	Skipped         *string    `json:"sync_skipped"`
+	Counts          *hostCounts
+	Disk            *disk
+	Cost            []contextCost `json:"context_cost"`
 }
 type hostEnvelope struct {
 	envelope
@@ -69,6 +74,17 @@ type hostResponse struct {
 	Report *report
 }
 type report struct {
+	ManagedFiles []struct {
+		Harness, Kind, Path, State string
+	} `json:"managed_files"`
+	Backups []struct {
+		ID, Path string
+		Created  time.Time `json:"created_at"`
+	}
+	Activity []struct {
+		At      time.Time
+		Summary string
+	}
 	Checkout *struct {
 		SHA   string `json:"sha256"`
 		Files []struct {
