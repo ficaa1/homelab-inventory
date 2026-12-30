@@ -183,6 +183,7 @@
 .library-table td:last-child { padding-right: 14px; }
 .library-table .sub { font-size: var(--fs-xs); margin-top: 4px; line-height: 1.5; }
 .library-title b { font-weight: 600; font-size: var(--fs-md); }
+.library-folder { overflow-wrap: anywhere; }
 .library-year { color: var(--text-3); font-size: var(--fs-xs); margin-left: 8px; }
 .library-expand { display: inline; border: 0; background: none; color: var(--text); padding: 0; text-align: left; cursor: pointer; }
 .library-expand > span:first-child { margin-right: 7px; color: var(--text-3); }

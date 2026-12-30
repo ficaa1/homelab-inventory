@@ -631,9 +631,11 @@
       if (status.status === 'none' && item.tags.archive) status = {status:'tagged'};
       var blocked = library.dryRun || !library.archiveEnabled || ['active','failed','pending_approval'].includes(status.status);
       var quality = [item.resolution ? item.resolution + 'p' : item.quality, item.dynamicRange, item.videoCodec].filter(Boolean).join(' · ');
+      // The Arr root folder shows which disk holds the title.
+      var folder = String(item.path || '').replace(/\/+$/, '').replace(/\/[^\/]*$/, '');
       var title = '<b>' + esc(item.title) + '</b>' + (item.year ? '<span class="library-year">' + item.year + '</span>' : '');
       return '<tr class="library-row"><td class="library-title">' + (tv ? '<button type="button" class="library-expand" data-library-expand="' + key + '" aria-expanded="' + !!expanded + '" aria-controls="library-seasons-' + item.id + '"><span aria-hidden="true">' + (expanded ? '▾' : '▸') + '</span>' + title + '</button>' : title) +
-        '<div class="sub">' + (tv ? (item.seasons || []).length + ' seasons' : (item.runtime ? item.runtime + ' min' : 'Movie')) + '</div></td><td class="library-type">' + (tv ? 'TV' : 'Movie') + '</td>' +
+        '<div class="sub">' + (tv ? (item.seasons || []).length + ' seasons' : (item.runtime ? item.runtime + ' min' : 'Movie')) + '</div>' + (folder ? '<div class="sub library-folder">' + esc(folder) + '</div>' : '') + '</td><td class="library-type">' + (tv ? 'TV' : 'Movie') + '</td>' +
         '<td class="library-size"><strong>' + esc(size(item.sizeBytes)) + '</strong><span class="library-bar" aria-hidden="true"><i style="width:' + (item.sizeBytes/maxSize*100).toFixed(2) + '%"></i></span></td><td class="library-quality">' + esc(quality || '—') + '</td>' +
         '<td class="library-tags">' + (item.tags.archive ? '<span>archive</span>' : '') + (item.tags.fourK ? '<span>4k</span>' : '') + (!item.tags.archive && !item.tags.fourK ? '<span class="sub">—</span>' : '') + '</td>' +
         '<td class="library-status">' + libPill(status) + libraryProgressSlot(item) + '</td><td class="library-action">' + (item.tags.archive ? (tv ? '<button class="btn" type="button" data-library-action="' + esc(key) + '"' + (blocked ? ' disabled' : '') + '>Seasons</button> ' : '') +
