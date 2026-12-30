@@ -31,6 +31,7 @@ type Evidence struct {
 type Volume struct {
 	Device   uint64
 	Free     int64
+	Total    int64
 	ReadOnly bool
 }
 
@@ -69,11 +70,17 @@ func (LocalFilesystem) Volume(p string) (Volume, error) {
 	if e = syscall.Statfs(p, &v); e != nil {
 		return Volume{}, fmt.Errorf("cannot inspect filesystem")
 	}
-	return Volume{Device: st.Device, Free: int64(v.Bavail) * int64(v.Bsize), ReadOnly: v.Flags&1 != 0}, nil
+	return Volume{Device: st.Device, Total: int64(v.Blocks) * int64(v.Bsize), Free: int64(v.Bavail) * int64(v.Bsize), ReadOnly: v.Flags&1 != 0}, nil
 }
 func (l LocalFilesystem) Walk(root string) ([]Evidence, error) {
+	return l.WalkContext(context.Background(), root)
+}
+func (l LocalFilesystem) WalkContext(ctx context.Context, root string) ([]Evidence, error) {
 	out := []Evidence{}
 	e := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return fmt.Errorf("cannot inspect recycle tree")
 		}

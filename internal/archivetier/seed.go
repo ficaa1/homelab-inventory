@@ -161,6 +161,10 @@ type SeedCommand struct {
 	Status string `json:"status"`
 	Body   struct {
 		Destination string `json:"destinationRootFolder"`
+		MovieID     int    `json:"movieId"`
+		SeriesID    int    `json:"seriesId"`
+		MovieIDs    []int  `json:"movieIds"`
+		SeriesIDs   []int  `json:"seriesIds"`
 		Movies      []struct {
 			ID     int    `json:"movieId"`
 			Source string `json:"sourcePath"`

@@ -79,8 +79,8 @@ func run() error {
 	defer store.Close()
 	sonarrURL, radarrURL, tautulliURL := os.Getenv("SONARR_URL"), os.Getenv("RADARR_URL"), os.Getenv("TAUTULLI_URL")
 	sonarrKey, radarrKey, tautulliKey := os.Getenv("SONARR_API_KEY"), os.Getenv("RADARR_API_KEY"), os.Getenv("TAUTULLI_API_KEY")
-	if (c.ArchiveEnabled || c.Seeding.Enabled) && (radarrURL == "" || radarrKey == "" || sonarrURL == "" || sonarrKey == "" || tautulliURL == "" || tautulliKey == "") {
-		return fmt.Errorf("Sonarr, Radarr and Tautulli must be configured for archive or seeding")
+	if (c.ArchiveEnabled || c.Seeding.Enabled || c.Tiering.Enabled) && (radarrURL == "" || radarrKey == "" || sonarrURL == "" || sonarrKey == "" || tautulliURL == "" || tautulliKey == "") {
+		return fmt.Errorf("Sonarr, Radarr and Tautulli must be configured for archive, seeding or auto-move")
 	}
 	client := mediapolicy.SharedHTTP(&mediapolicy.Transport{Apply: *apply, Store: store, SonarrOrigin: sonarrURL, RadarrOrigin: radarrURL, QbitOrigin: os.Getenv("QBIT_URL"), NoSearch: *noSearch})
 	svc := &mediapolicy.Service{Config: c, Store: store, DryRun: !*apply, Interval: *interval, LibraryClients: map[string]*archivetier.Client{}}
@@ -92,14 +92,17 @@ func run() error {
 		a.HTTP, a.Safety = client, c.Archive
 		svc.LibraryClients[v.kind] = a
 	}
+	plex := archivetier.NewPlex(tautulliURL, tautulliKey)
+	plex.HTTP = client
+	if c.Tiering.Enabled {
+		svc.TierPlex = plex
+	}
 	if c.ArchiveEnabled {
 		archiveStore := &archivetier.Store{Dir: *dir, LoadState: store.LoadArchive, SaveState: store.SaveArchive, AuditRecord: store.Audit, AuditDetailRecord: store.AuditDetail, Writable: store.WriteAllowed}
 		r := &archivetier.Runner{Interval: *interval, Config: c.Archive, Store: archiveStore, DryRun: !*apply, NoSearch: *noSearch, Now: time.Now, Arr: map[string]archivetier.ArrAPI{}, Acquire: func(t archivetier.Target) (func(), error) { return store.Acquire(t.Key(), "archive") }, RecycleCheck: c.Archive.RecycleCheck}
 		for kind, a := range svc.LibraryClients {
 			r.Arr[kind] = a
 		}
-		plex := archivetier.NewPlex(tautulliURL, tautulliKey)
-		plex.HTTP = client
 		r.Plex = plex
 		r.DState = func() (int, error) { return archivetier.CountDState(c.Archive.ProcRoot) }
 		r.DownloadFree = c.Archive.DownloadFree
@@ -118,8 +121,6 @@ func run() error {
 		if os.Getenv("QBIT_URL") == "" || os.Getenv("QBIT_USER") == "" || os.Getenv("QBIT_PASSWORD") == "" {
 			return fmt.Errorf("qBittorrent URL, user and password required for seeding")
 		}
-		plex := archivetier.NewPlex(tautulliURL, tautulliKey)
-		plex.HTTP = client
 		svc.Seeding = &mediapolicy.SeedMover{Qbit: mediapolicy.NewSeedQbit(os.Getenv("QBIT_URL"), os.Getenv("QBIT_USER"), os.Getenv("QBIT_PASSWORD"), client), Active: plex.Active}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -141,10 +142,17 @@ func run() error {
 	if token == "" {
 		return fmt.Errorf("MEDIA_POLICY_TOKEN required in daemon mode")
 	}
+	tierDone := make(chan struct{})
+	go func() {
+		defer close(tierDone)
+		svc.RunTierChecks(ctx, func(err error) { log.Print(err) })
+	}()
 	server := &http.Server{Addr: *addr, Handler: svc.Handler(token), ReadHeaderTimeout: 5 * time.Second}
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.ListenAndServe() }()
 	defer func() {
+		stop()
+		<-tierDone
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		server.Shutdown(ctx)

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ficaa1/homelab-inventory/internal/mediapolicy/tieringapi"
 	"github.com/ficaa1/homelab-inventory/internal/plugin"
 )
 
@@ -24,6 +25,23 @@ import (
 func (p *Integration) API(ctx context.Context, req plugin.APIRequest) (plugin.APIResponse, error) {
 	route := req.Method + " " + req.Path
 	switch route {
+	case "GET tiering":
+		status, raw, err := p.call(ctx, "GET", "/tiering", nil)
+		if status == http.StatusNotFound {
+			return refuse(status, "Auto-move unavailable")
+		}
+		return plugin.APIResponse{Status: status, Body: raw}, err
+	case "PUT tiering/settings", "POST tiering/keep", "POST tiering/run", "POST tiering/move", "POST tiering/stop", "POST tiering/dismiss":
+		if _, err := tieringapi.Decode(req.Path, req.Body, false); err != nil {
+			return refuse(400, err.Error())
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(req.Body, &fields); err != nil {
+			return refuse(400, "Invalid request")
+		}
+		fields["requestedBy"], _ = json.Marshal(actor(req.Actor))
+		body, _ := json.Marshal(fields)
+		return p.relay(ctx, req.Method, "/"+req.Path, body)
 	case "GET status":
 		return p.status(ctx)
 	case "GET library":
@@ -87,6 +105,8 @@ func (p *Integration) API(ctx context.Context, req plugin.APIRequest) (plugin.AP
 // service drops the result when the request is cut off, so search waits longer.
 func (*Integration) APITimeout(method, path string) time.Duration {
 	switch {
+	case path == "tiering" || strings.HasPrefix(path, "tiering/"):
+		return 25 * time.Second
 	case path == "search":
 		return 2 * time.Minute
 	case strings.HasPrefix(path, "seeding"):

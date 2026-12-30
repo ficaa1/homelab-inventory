@@ -27,7 +27,7 @@ halt for inspection rather than replaying a write.
 - Sonarr v4 and Radarr with API keys, explicit indexer IDs, and matching path
   mappings. Write admission checks the exact `reviewedVersions` in the policy;
   update those only after reviewing the installed versions' API behavior.
-- Tautulli with an API key when archive or seeding is enabled. Its Plex library
+- Tautulli with an API key when any worker is enabled. Its Plex library
   identities, playback history and current streams provide safety checks.
 - qBittorrent when seeding is enabled. The mover checks qBittorrent 5.2.3 and
   libtorrent 2.0.14.0; unsupported versions or missing fields refuse a move.
@@ -49,7 +49,7 @@ halt for inspection rather than replaying a write.
 Copy `policy.example.json` to `policy.json` and `env.example` to `.env`. Set a
 random `MEDIA_POLICY_TOKEN` of at least 32 characters and fill only the service
 credentials you use. Keep `.env` private (`chmod 600 .env`); the policy file
-contains settings rather than secrets. Both workers start disabled.
+contains settings rather than secrets. All workers start disabled.
 
 From this directory, create `state/` writable by the container's numeric UID
 and GID, then run:
@@ -118,6 +118,25 @@ mappings disjoint. Create the configured destination parent. For subtitle
 carry-over, map only the needed library roots in `sidecarMounts`. For restore
 and purge, `restoreMounts` must cover library files, recycle bins and quarantine.
 A read-only inspection mount never grants filesystem write permission.
+
+## Auto-move
+
+Set `tiering.enabled`, map each app’s fast and destination library roots, and
+mount both disks read-only at the inspection paths. Radarr or Sonarr moves
+each whole title. The service checks free space, link counts, playback,
+queues and leases. It verifies every file and the empty source before
+releasing the title. Keep at least `slowMinFreeGB` free on the destination.
+
+In Archive → Library → Auto-move, enable automatic runs separately. Defaults
+are 01:00–06:00 in `archive.timezone`, starting below 200 GB free and stopping
+at 300 GB (decimal). Equal times allow any hour. Titles idle for 14 days or
+unplayed for 30 days go first by oldest activity. Keep excludes a title.
+A manual run ignores the schedule and start threshold. Moving one title
+also ignores age and the fast disk target.
+
+A halted move retains its lease across restarts. Inspect both folders and
+the app’s command history before dismissing it. Dismissal only clears the
+job and lease.
 
 ## State and recovery
 

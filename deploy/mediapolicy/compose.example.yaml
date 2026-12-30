@@ -13,6 +13,7 @@ services:
       - ./state:/state
       - /data/media:/inspection/media:ro
       - /data/downloads:/inspection/downloads:ro
+      # - /fast:/inspection/fast:ro
       # Enable only the writable views needed by your policy settings.
       # - /data/media:/writable/media
       # - /data/downloads:/writable/downloads

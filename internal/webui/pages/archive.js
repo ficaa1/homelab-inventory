@@ -23,6 +23,7 @@
   var notice = {}, open = {}, request = 0, ownerBusy = false, ownerNotice = "";
   var libFilter = "all", libQuery = "", libExpanded = {}, libNotice = "", libLoading = false;
   var seedLoading = false;
+  var tiering = null, amSeq = 0, amReading = "", amTimer = null, amWait = false, amAll = false, amError = "";
   var poll = { timer: null, last: 0, busy: false, again: false, fails: 0, ran: false };
   var liveText = null;
   var stripOpen = true, linger = {}, goTargets = {}, lingerTimer = null, pending = null;
@@ -606,6 +607,7 @@
   function renderLibrary() {
     if (!library) return;
     var html = '<div class="arc-head library-heading"><h1>Library</h1><span class="spacer"></span>' + archiveLibrarySwitch() + '</div><div class="kpis arc-kpis library-kpis"><div class="tile" id="library-total"></div><div class="tile" id="library-top"></div><div class="tile" id="library-saved"></div></div>' +
+      '<div id="library-tiering" data-key="tiering">' + tieringRow() + '</div>' +
       '<div class="library-tools"><div class="library-filters" role="group" aria-label="Media type">' + ['all','radarr','sonarr'].map(function(k,i) {
         return '<button type="button" data-library-filter="' + k + '" aria-pressed="' + (libFilter === k) + '">' + ['All','Movies','TV'][i] + '</button>';
       }).join('') + '</div><div class="library-find"><input id="library-search" type="search" placeholder="Search titles…" aria-label="Search library titles" value="' + esc(libQuery) + '"><button class="btn" data-library-refresh>Refresh</button></div></div>' +
@@ -725,6 +727,149 @@
         if (live()) { msg("library-action-msg", (tagged ? "Tags were updated. " : "") + err.message, true); $("library-apply").disabled = false; }
       }).then(function () { loadLibrary(true); });
     };
+  }
+
+  // ------------------------------------------------------------ auto-move
+  //
+  // One row above the library opens a sheet that holds everything: switch,
+  // current move, rules and titles. Rules save as they change.
+
+  var AM_GB = [50, 100, 150, 200, 250, 300, 400, 500, 750, 1000, 1500, 2000], AM_DAYS = [3, 7, 14, 30, 60, 90, 180, 365];
+
+  function amBusyJob() { var j = tiering && tiering.job; return j && j.phase !== "halted" ? j : null; }
+  function amLast() { return ((tiering.results || [])[0] || {}).at || ""; }
+  function amPct(j) { return j.sizeBytes ? clamp(j.copiedBytes / j.sizeBytes * 100) : 0; }
+  function amUsed() { var f = tiering.fast; return f.totalBytes ? clamp((1 - f.freeBytes / f.totalBytes) * 100) : 0; }
+
+  function loadTiering() {
+    // One read at a time: a slow answer must not be dropped for the next poll.
+    if (st.view !== "library" || amReading === amSeq + ":" + st.gen) return Promise.resolve();
+    var gen = st.gen, seq = amSeq, mine = amReading = seq + ":" + gen;
+    return HI.get(ID, "tiering").then(function (v) { if (gen === st.gen && seq === amSeq) amApply(v); }, function (err) {
+      if (fail(err) || gen !== st.gen || seq !== amSeq) return;
+      if (err.status === 404) tiering = null; // an older service has no auto-move
+      renderTieringRow();
+    }).then(function () { if (amReading === mine) amReading = ""; });
+  }
+  function amApply(v) {
+    var last = tiering && amLast();
+    tiering = v && v.configured ? v : null;
+    renderTieringRow(); renderTieringSheet();
+    if (last != null && tiering && amLast() !== last) loadLibrary(true);
+    clearTimeout(amTimer);
+    if (tiering && tiering.loading) amTimer = setTimeout(loadTiering, 1500);
+  }
+
+  function renderTieringRow() {
+    var el = $("library-tiering");
+    if (el) morph(el, tieringRow());
+  }
+  function tieringRow() {
+    if (!tiering) return "";
+    var j = tiering.job, busy = amBusyJob();
+    var state = busy ? "Moving " + busy.title : j ? "Stopped" : tiering.settings.enabled ? "On" : "Off";
+    return '<button type="button" class="am-row" data-am-open aria-haspopup="dialog"><span class="am-top"><b>Auto-move</b><span class="am-state">' + (j && !busy ? pill(state, "warning") : esc(state)) + '</span><span class="am-chev" aria-hidden="true">›</span></span>' +
+      '<span class="am-meter" aria-hidden="true"><i' + progressScale(busy ? amPct(busy) : amUsed()) + '></i></span>' +
+      '<span class="sub">' + (busy ? esc(gb(busy.copiedBytes)) + " of " + esc(gb(busy.sizeBytes)) : esc(gb(tiering.fast.freeBytes)) + " free on " + esc(tiering.fast.name)) + '</span></button>';
+  }
+
+  function openTiering() {
+    if (!tiering) return;
+    amAll = false; amError = "";
+    sheet('<div id="tiering-sheet" class="am"></div>', "Auto-move");
+    var el = $("tiering-sheet");
+    el.addEventListener("click", amClick);
+    el.addEventListener("change", amChange);
+    renderTieringSheet();
+  }
+
+  function amSelect(key, label, options, value, format) {
+    if (options.indexOf(value) < 0) options = options.concat([value]).sort(function (a, b) { return a < b ? -1 : 1; });
+    return '<select id="am-' + key + '" data-am-set="' + key + '" aria-label="' + esc(label) + '">' + options.map(function (o) {
+      return '<option value="' + esc(o) + '"' + (o === value ? " selected" : "") + ">" + esc(format(o)) + "</option>";
+    }).join("") + "</select>";
+  }
+  function amRule(label, control) { return '<div class="am-rule"><span>' + label + "</span><span>" + control + "</span></div>"; }
+  function amTitle(t, sub, buttons) {
+    return '<li data-key="' + esc(t.kind + ":" + t.id) + '"><span class="am-name"><b>' + esc(t.title) + '</b><span class="sub">' + sub + "</span></span>" + (buttons || "") + "</li>";
+  }
+  function amButton(action, t, label) {
+    return '<button class="btn" type="button" data-am="' + action + '" data-am-kind="' + esc(t.kind) + '" data-am-id="' + t.id + '" aria-label="' + esc(label + " " + t.title) + '"' + (amWait || tiering.dryRun || (action === "move" && (tiering.job || (tiering.run || {}).active)) ? " disabled" : "") + ">" + label + "</button>";
+  }
+  function amDay(iso) {
+    var d = new Date(iso), o = { day: "numeric", month: "short" };
+    if (d.getFullYear() !== new Date().getFullYear()) o.year = "numeric";
+    return d.toLocaleDateString(undefined, o);
+  }
+
+  function renderTieringSheet() {
+    var el = $("tiering-sheet");
+    if (!el || !tiering) return;
+    var t = tiering, s = t.settings, j = t.job, run = t.run || {}, off = amWait || t.dryRun ? " disabled" : "";
+    var gbs = function (n) { return n >= 1000 ? n / 1000 + " TB" : n + " GB"; }, days = function (n) { return n + " days"; }, same = function (v) { return v; };
+    var hours = []; for (var i = 0; i < 24; i++) hours.push(pad(i) + ":00");
+    var list = t.candidates || [], next = list.filter(function (c) { return c.next; }), freed = next.reduce(function (n, c) { return n + c.sizeBytes; }, 0);
+    var shown = amAll ? list : list.slice(0, 5), skipped = t.skipped || [], kept = t.kept || [], results = (t.results || []).slice(0, 5);
+    morph(el, '<div class="am-head"><h3>Auto-move</h3><button type="button" class="switch" role="switch" data-am="toggle" aria-label="Auto-move" aria-checked="' + !!s.enabled + '"' + off + '></button></div>' +
+      '<div class="am-disk"><strong>' + esc(gb(t.fast.freeBytes)) + '</strong> <span class="sub">free on ' + esc(t.fast.name) + '</span><span class="am-meter" aria-hidden="true"><i' + progressScale(amUsed()) + "></i></span></div>" +
+      '<div id="am-msg" class="arc-msg warn' + (amError || t.warning ? "" : " hidden") + '" role="status">' + esc(amError || t.warning || "") + "</div>" +
+      (j ? '<div class="am-job" data-key="job"><div class="am-name"><b>' + esc(j.title) + '</b><span class="sub">' + (j.phase === "halted" ? "Stopped" + (j.error ? " · " + esc(j.error) : "") : j.phase === "checking" ? "Checking" : esc(gb(j.copiedBytes)) + " of " + esc(gb(j.sizeBytes)) + (run.stopRequested ? " · stopping after" : "")) + "</span></div>" +
+        (j.phase === "halted" ? '<button class="btn" type="button" data-am="dismiss"' + off + ">Dismiss</button>" : run.active && !run.stopRequested ? '<button class="btn" type="button" data-am="stop"' + off + ' title="Finishes this title first">Stop after this</button>' : "") +
+        (j.phase === "halted" ? "" : bar(amPct(j), "", "Moving " + j.title)) + "</div>" : "") +
+      '<div class="am-sub" data-key="next-head"><h4>Up next</h4>' + (next.length && !j && !run.active ? '<button class="btn primary" type="button" data-am="run"' + off + ">Free " + esc(gb(freed)) + " now</button>" : "") + "</div>" +
+      (list.length ? '<ul class="am-list" data-key="next">' + shown.map(function (c) {
+        return amTitle(c, esc(gb(c.sizeBytes)) + " · " + (c.lastPlayed ? "Played " + esc(amDay(c.lastPlayed)) : "Never played"), amButton("keep", c, "Keep") + amButton("move", c, "Move"));
+      }).join("") + "</ul>" + (list.length > shown.length ? '<button class="btn am-more" type="button" data-am="all">Show ' + (list.length - shown.length) + " more</button>" : "") : '<div class="sub am-none" data-key="next">' + (t.loading ? "Checking…" : "Nothing to move") + "</div>") +
+      '<div class="am-rules" data-key="rules">' +
+        amRule("Start below", amSelect("startBelowGB", "Start below", AM_GB, s.startBelowGB, gbs)) +
+        amRule("Free up to", amSelect("stopAtGB", "Free up to", AM_GB.filter(function (n) { return n > s.startBelowGB; }), s.stopAtGB, gbs)) +
+        amRule("Not played for", amSelect("idleDays", "Not played for", AM_DAYS, s.idleDays, days)) +
+        amRule("If never played", amSelect("unplayedDays", "If never played", AM_DAYS, s.unplayedDays, days)) +
+        amRule("Between", amSelect("start", "From", hours, s.start, same) + " – " + amSelect("end", "To", hours, s.end, same)) + "</div>" +
+      (kept.length ? '<h4 data-key="kept-head">Kept</h4><ul class="am-list" data-key="kept">' + kept.map(function (c) { return amTitle(c, esc(gb(c.sizeBytes)), amButton("unkeep", c, "Unkeep")); }).join("") + "</ul>" : "") +
+      (skipped.length ? '<details class="am-skip" data-key="skipped"><summary>Skipped ' + skipped.length + '</summary><ul class="am-list">' + skipped.map(function (c) { return amTitle(c, esc(gb(c.sizeBytes)) + " · " + esc(c.reason), amButton("keep", c, "Keep") + (/^(New|Recently played)$/.test(c.reason) ? amButton("move", c, "Move") : "")); }).join("") + "</ul></details>" : "") +
+      (results.length ? '<h4 data-key="recent-head">Recent</h4><ul class="am-list" data-key="recent">' + results.map(function (r) {
+        return '<li><span class="am-name"><b>' + esc(r.title) + '</b><span class="sub">' + esc(gb(r.sizeBytes)) + " · " + esc(amDay(r.at)) + (r.reason ? " · " + esc(r.reason) : "") + "</span></span>" + (r.result === "done" ? "" : pill("Failed", "warning")) + "</li>";
+      }).join("") + "</ul>" : ""));
+    // An option's attribute does not move a select the user already changed.
+    ["startBelowGB", "stopAtGB", "idleDays", "unplayedDays", "start", "end"].forEach(function (k) { var c = $("am-" + k); if (c) { c.value = String(s[k]); c.disabled = !!off; } });
+  }
+
+  function amSend(path, method, body) {
+    if (amWait) return;
+    amWait = true; amError = ""; amSeq++;
+    var gen = st.gen;
+    renderTieringSheet();
+    HI.send(ID, "tiering/" + path, method, body).then(function (v) {
+      amSeq++; // a read begun during the write may predate it
+      if (gen !== st.gen) { amWait = false; return; }
+      if (v && v.settings) { amWait = false; amApply(v); return; }
+      return loadTiering().then(function () { amWait = false; renderTieringSheet(); tick(); }); // tick picks the faster poll
+    }).catch(function (err) {
+      amWait = false;
+      if (fail(err) || gen !== st.gen) return;
+      amError = err.message || "Failed";
+      renderTieringSheet(); loadTiering();
+    });
+  }
+  function amSave(change) { amSend("settings", "PUT", Object.assign({}, tiering.settings, change)); }
+  function amChange(e) {
+    var key = e.target.getAttribute("data-am-set"), v = e.target.value, change = {};
+    if (!key || !tiering) return;
+    change[key] = key === "start" || key === "end" ? v : Number(v);
+    // Raising the start past the target raises the target with it.
+    if (key === "startBelowGB" && change[key] >= tiering.settings.stopAtGB) change.stopAtGB = AM_GB.filter(function (n) { return n > change[key]; })[0] || change[key] + 100;
+    amSave(change);
+  }
+  function amClick(e) {
+    var b = e.target.closest("[data-am]");
+    if (!b || b.disabled || !tiering) return;
+    var a = b.getAttribute("data-am"), t = { kind: b.getAttribute("data-am-kind"), id: Number(b.getAttribute("data-am-id")) };
+    if (a === "all") { amAll = true; renderTieringSheet(); }
+    else if (a === "toggle") amSave({ enabled: !tiering.settings.enabled });
+    else if (a === "keep" || a === "unkeep") amSend("keep", "POST", { kind: t.kind, id: t.id, keep: a === "keep" });
+    else if (a === "move") amSend("move", "POST", t);
+    else amSend(a, "POST", {}); // run, stop, dismiss
   }
 
   // ------------------------------------------------------------ seeding view
@@ -1166,7 +1311,7 @@
 
   function moving() {
     var m = model(), info = (status || {}).info || {};
-    return m.running.length > 0 || m.done.length > 0 || m.queued.some(function (r) { return r.key.indexOf("search:") === 0; }) || !!(info.runNow || {}).pending;
+    return m.running.length > 0 || !!amBusyJob() || !!((tiering || {}).run || {}).active || m.done.length > 0 || m.queued.some(function (r) { return r.key.indexOf("search:") === 0; }) || !!(info.runNow || {}).pending;
   }
 
   function tick() {
@@ -1175,7 +1320,7 @@
     if (poll.busy) { poll.again = true; return; }
     poll.busy = true; poll.ran = true;
     var gen = st.gen;
-    if (st.view === "library") loadLibraryActivity();
+    if (st.view === "library") { loadLibraryActivity(); if (!amWait) loadTiering(); }
     HI.get(ID, "status").then(function (v) {
       if (gen !== st.gen) return;
       applyStatus(v);
@@ -1266,6 +1411,7 @@
     else if (a("data-library-filter")) { libFilter = a("data-library-filter"); renderLibrary(); }
     else if (a("data-library-expand")) { var k = a("data-library-expand"); libExpanded[k] = !libExpanded[k]; renderLibrary(); }
     else if (a("data-library-action")) openLibraryAction(a("data-library-action"));
+    else if (b.hasAttribute("data-am-open")) openTiering();
     else if (b.hasAttribute("data-seed-refresh")) loadSeeding();
     else if (a("data-seed-hash")) previewSeeding(a("data-seed-hash"));
     else if (b.hasAttribute("data-seed-all")) confirmAll(false);
@@ -1335,7 +1481,7 @@
     },
     hide: function () {
       st.gen++;
-      clearTimeout(poll.timer); clearTimeout(lingerTimer);
+      clearTimeout(poll.timer); clearTimeout(lingerTimer); clearTimeout(amTimer);
       poll.timer = null; poll.busy = false; poll.ran = false;
       document.removeEventListener("visibilitychange", onVisibility);
       if (st.root) {

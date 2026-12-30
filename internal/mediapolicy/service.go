@@ -16,6 +16,7 @@ import (
 )
 
 type Config struct {
+	Tiering        TieringConfig      `json:"tiering"`
 	Seeding        SeedConfig         `json:"seeding"`
 	Archive        archivetier.Config `json:"archive"`
 	ArchiveEnabled bool               `json:"archiveEnabled"`
@@ -25,6 +26,9 @@ func DefaultConfig() Config {
 	return Config{Seeding: DefaultSeedConfig(), Archive: archivetier.DefaultConfig()}
 }
 func (c Config) Validate() error {
+	if err := c.Tiering.validate(c.Archive.Timezone); err != nil {
+		return err
+	}
 	if err := c.Seeding.Validate(); err != nil {
 		return err
 	}
@@ -63,7 +67,9 @@ type Status struct {
 // Service serializes archive policy passes; title leases extend exclusion from
 // a selected archive release through download, import, verification and failure.
 type Service struct {
-	seedWG sync.WaitGroup
+	TierPlex *archivetier.Plex
+	tier     tierWorker
+	seedWG   sync.WaitGroup
 	// seedQueueRunning is guarded by mu: at most one queue drainer.
 	seedQueueRunning bool
 	seedLive         seedObservation
@@ -91,9 +97,11 @@ type Service struct {
 
 // Tick reconciles archive work before processing optional searches.
 func (s *Service) Tick(ctx context.Context, now time.Time) error {
+	started := time.Now()
 	s.tick.Lock()
-	defer s.tick.Unlock()
-	return s.tickLocked(ctx, now, false)
+	err := s.tickLocked(ctx, now, false)
+	s.tick.Unlock()
+	return errors.Join(err, s.tierTick(ctx, now.Add(time.Since(started))))
 }
 
 // RunNowTick is the operator's "Check now": discovery can run any time,
@@ -213,6 +221,9 @@ func (s *Service) Handler(token string) http.Handler {
 	for _, path := range []string{"/archive/pause", "/archive/job/approve", "/archive/job/drop", "/archive/search/reorder", "/archive/approvals/reorder", "/seeding/stop", "/seeding/queue/reorder"} {
 		mux.HandleFunc("POST "+path, s.handleOwnerControl)
 	}
+	for _, route := range []string{"GET /tiering", "PUT /tiering/settings", "POST /tiering/keep", "POST /tiering/run", "POST /tiering/move", "POST /tiering/stop", "POST /tiering/dismiss"} {
+		mux.HandleFunc(route, s.handleTiering)
+	}
 	mux.HandleFunc("GET /archive/selection", s.handleSelection)
 	mux.HandleFunc("PUT /archive/selection", s.handleSelection)
 	mux.HandleFunc("POST /archive/selection/preview", s.handleSelection)
@@ -233,7 +244,7 @@ func (s *Service) Handler(token string) http.Handler {
 	mux.HandleFunc("POST /archive/purge", s.handlePurge)
 	mux.HandleFunc("POST /archive/purge-all", s.handlePurgeAll)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodPost && !(r.Method == http.MethodPut && r.URL.Path == "/archive/selection") {
+		if r.Method != http.MethodGet && r.Method != http.MethodPost && !(r.Method == http.MethodPut && (r.URL.Path == "/archive/selection" || r.URL.Path == "/tiering/settings")) {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}

@@ -181,7 +181,7 @@ when the operator confirms replacement.
 
 | Integration | Active functionality | External state |
 | --- | --- | --- |
-| Archive | Policy status, paginated library/seeding, cached-release approvals, policy tags/scoring, queue controls, reviewed restore/purge | The [included media-policy service](../deploy/mediapolicy/README.md) owns workers, leases, jobs and media |
+| Archive | Policy status, paginated library/seeding, Auto-move between library disks, cached-release approvals, policy tags/scoring, queue controls, reviewed restore/purge | The [included media-policy service](../deploy/mediapolicy/README.md) owns workers, leases, jobs and media |
 | Media | Per-title and per-season download/import progress, including import-history joins | Existing Arr services |
 | Network | Optional Prometheus metrics/probes, route-provider routes, inventory VPN facts, seeding-only qBittorrent reads, native bounded speed measurements/history | Existing exporters, route provider and qBittorrent |
 | Cloudflare | Zone identity/plan, paginated DNS and complete UTC day/week hourly analytics | Cloudflare zone (read permissions only) |

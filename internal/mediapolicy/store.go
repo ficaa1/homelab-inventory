@@ -28,6 +28,7 @@ type ArchiveSearch struct {
 }
 
 type State struct {
+	Tiering         tierState       `json:"tiering,omitzero"`
 	ArchivePaused   bool            `json:"archivePaused"`
 	ArchiveSearches []ArchiveSearch `json:"archiveSearches,omitempty"`
 	// Preserve the original override value across unrelated state writes. Only
@@ -96,6 +97,9 @@ type Store struct {
 	state  State
 	poison error
 	refs   map[string]int
+
+	tierObserved  *tierJob
+	tierWrittenAt time.Time
 }
 
 func OpenStore(dir string) (*Store, error) {
@@ -122,7 +126,7 @@ func OpenStore(dir string) (*Store, error) {
 		s.Close()
 		return nil, fmt.Errorf("cannot load media policy state")
 	}
-	if s.state.Version != 1 || s.state.Leases == nil {
+	if s.state.Version != 1 || s.state.Leases == nil || !s.state.Tiering.valid() {
 		s.Close()
 		return nil, fmt.Errorf("invalid media policy state")
 	}
@@ -145,6 +149,9 @@ func OpenStore(dir string) (*Store, error) {
 	// Transient leases end with the process; write intents remain in each policy
 	// and must reconcile before its next request. An archive job retains exclusion.
 	s.state.Leases = map[string]Lease{}
+	if j := s.state.Tiering.Job; j != nil {
+		j.Resume = true
+	}
 	if s.state.Seeding.holds() {
 		s.state.Seeding.Phase = "halted"
 		s.state.Seeding.Error = "Stopped. Check status."
@@ -172,8 +179,54 @@ func clone[T any](v T) T { b, _ := json.Marshal(v); var out T; json.Unmarshal(b,
 func (s *Store) Snapshot() State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := clone(s.state)
-	return out
+	out := s.state
+	if s.tierObserved != nil {
+		out.Tiering.Job = s.tierObserved
+	}
+	return clone(out)
+}
+
+func (s *Store) tieringSummary() tierSummary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job := s.state.Tiering.Job
+	if s.tierObserved != nil {
+		job = s.tierObserved
+	}
+	summary := tierSummary{Configured: true}
+	if job != nil {
+		progress := job.tierProgress
+		summary.Job = &progress
+	}
+	if s.state.Tiering.Run != nil {
+		run := *s.state.Tiering.Run
+		summary.Run = &run
+	}
+	return summary
+}
+
+// Keep observations live while checkpointing byte progress at most every 30 seconds.
+func (s *Store) observeTier(now time.Time, job *tierJob) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	saved := s.state.Tiering.Job
+	s.tierObserved = job
+	writtenAt := s.tierWrittenAt
+	if writtenAt.IsZero() {
+		writtenAt = saved.Started
+	}
+	progress := saved.CopiedBytes != job.CopiedBytes || !saved.ProgressAt.Equal(job.ProgressAt)
+	if saved.Phase == job.Phase && (!progress || now.Sub(writtenAt) < 30*time.Second) {
+		return nil
+	}
+	s.state.Tiering.Job = job
+	if err := s.saveLocked(); err != nil {
+		s.state.Tiering.Job = saved
+		return err
+	}
+	s.tierObserved = nil
+	s.tierWrittenAt = now
+	return nil
 }
 func (s *Store) WriteAllowed() error {
 	s.mu.Lock()
@@ -185,6 +238,9 @@ func (s *Store) WriteAllowed() error {
 }
 
 func (s *Store) retainPolicies() {
+	if j := s.state.Tiering.Job; j != nil {
+		s.state.Leases[j.key()] = Lease{Owner: "tiering", Since: j.Started}
+	}
 	if s.state.Seeding.holds() {
 		for _, key := range s.state.Seeding.Plan.Titles {
 			s.state.Leases[key] = Lease{Owner: "seeding", Since: s.state.Seeding.Started}
@@ -244,6 +300,51 @@ func (s *Store) SaveArchive(st archivetier.State) error {
 	}
 	return err
 }
+
+// updatePolicy saves a transition and its retained leases together. An
+// admission check runs under the same lock as the competing mover's checks.
+func (s *Store) updatePolicy(owner string, change func(*State) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.updatePolicyLocked(owner, change)
+}
+
+func (s *Store) updateTier(action string, detail any, change func(*State) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job := s.state.Tiering.Job
+	err := s.updatePolicyLocked("tiering", func(st *State) error {
+		if err := change(st); err != nil {
+			return err
+		}
+		return s.auditDetailLocked("tiering_"+action, nil, detail)
+	})
+	if err == nil && job != s.state.Tiering.Job {
+		s.tierObserved = nil
+		s.tierWrittenAt = time.Time{}
+	}
+	return err
+}
+
+func (s *Store) updatePolicyLocked(owner string, change func(*State) error) error {
+	old := clone(s.state)
+	if err := change(&s.state); err != nil {
+		s.state = old
+		return err
+	}
+	for key, l := range s.state.Leases {
+		if l.Owner == owner && s.refs[key] == 0 {
+			delete(s.state.Leases, key)
+		}
+	}
+	s.retainPolicies()
+	err := s.saveLocked()
+	if err != nil {
+		s.state = old
+	}
+	return err
+}
+
 func (s *Store) Finish(now time.Time, err error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -273,6 +374,8 @@ func (s *Store) leaseBusyLocked(key string, l Lease) error {
 
 func (s *Store) ownerRunningLocked(owner string) bool {
 	switch owner {
+	case "tiering":
+		return s.state.Tiering.Job != nil && s.state.Tiering.Job.Phase != "halted"
 	case "seeding":
 		return s.state.Seeding != nil && seedPhaseActive(s.state.Seeding.Phase)
 	case "archive":
@@ -317,6 +420,10 @@ func (s *Store) Audit(action string, j *archivetier.Job) error { return s.AuditD
 func (s *Store) AuditDetail(action string, j *archivetier.Job, detail any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.auditDetailLocked(action, j, detail)
+}
+
+func (s *Store) auditDetailLocked(action string, j *archivetier.Job, detail any) error {
 	if s.poison != nil {
 		return s.poison
 	}

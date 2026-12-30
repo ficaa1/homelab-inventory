@@ -58,6 +58,20 @@
       "minScore": 60
     }
   },
+  "tiering": {
+    "enabled": false,
+    "fastName": "Fast",
+    "slowName": "Capacity",
+    "slowMinFreeGB": 500,
+    "roots": {
+      "radarr": {"from": "/fast/movies", "to": "/data/media/movies"},
+      "sonarr": {"from": "/fast/series", "to": "/data/media/series"}
+    },
+    "mounts": [
+      {"appRoot": "/fast", "localRoot": "/inspection/fast"},
+      {"appRoot": "/data/media", "localRoot": "/inspection/media"}
+    ]
+  },
   "seeding": {
     "enabled": false,
     "downloadRoot": "/data/downloads/completed",

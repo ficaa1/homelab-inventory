@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/ficaa1/homelab-inventory/internal/archivetier"
@@ -13,11 +15,29 @@ func TestExampleConfigsLoad(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", p, err)
 		}
-		c.ArchiveEnabled, c.Seeding.Enabled = true, true
+		c.ArchiveEnabled, c.Seeding.Enabled, c.Tiering.Enabled = true, true, true
 		if err := c.Validate(); err != nil {
 			t.Errorf("enabled workers: %v", err)
 		}
 	}
+}
+
+func TestExampleTierInspectionMount(t *testing.T) {
+	const dir = "../../deploy/mediapolicy/"
+	cfg, err := readConfig(dir + "policy.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compose, err := os.ReadFile(dir + "compose.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mount := range cfg.Tiering.Mounts {
+		if mount.AppRoot == "/fast" && strings.Contains(string(compose), "# - "+mount.AppRoot+":"+mount.LocalRoot+":ro\n") {
+			return
+		}
+	}
+	t.Fatal("Compose lacks the optional read-only fast inspection mount from the sample policy")
 }
 
 func TestRestoreSelectsFailedListWithoutLosingActiveJob(t *testing.T) {

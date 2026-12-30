@@ -60,24 +60,7 @@ func SeedLinkable(p SeedPlan) bool {
 // UpdateSeeding applies one change to the seeding job, queue and results in a
 // single durable write. A change that returns an error leaves state untouched.
 func (s *Store) UpdateSeeding(change func(*State) error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	old := clone(s.state)
-	if err := change(&s.state); err != nil {
-		s.state = old
-		return err
-	}
-	for key, l := range s.state.Leases {
-		if l.Owner == "seeding" && s.refs[key] == 0 {
-			delete(s.state.Leases, key)
-		}
-	}
-	s.retainPolicies()
-	err := s.saveLocked()
-	if err != nil {
-		s.state = old
-	}
-	return err
+	return s.updatePolicy("seeding", change)
 }
 
 func addSeedResults(st *State, rs ...SeedQueueResult) {
@@ -112,6 +95,9 @@ func (s *Service) beginSeed(p SeedPlan, fromQueue bool) (*SeedJob, func(), error
 		err = s.Store.UpdateSeeding(func(st *State) error {
 			if st.ArchivePaused {
 				return fmt.Errorf("Paused by owner")
+			}
+			if st.Tiering.Job != nil {
+				return fmt.Errorf("Another move in progress")
 			}
 			if fromQueue {
 				if len(st.SeedQueue) == 0 || st.SeedQueue[0].Hash != p.Hash || st.SeedQueue[0].PlanHash != p.PlanHash {
@@ -369,7 +355,7 @@ func seedQueueTransient(err error) bool {
 // whether the head must wait for a transient refusal to clear.
 func (s *Service) seedQueueStep(ctx context.Context) bool {
 	st := s.Store.Snapshot()
-	if st.ArchivePaused {
+	if st.ArchivePaused || st.Tiering.Job != nil {
 		return true
 	}
 	if len(st.SeedQueue) == 0 {

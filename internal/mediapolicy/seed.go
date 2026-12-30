@@ -193,6 +193,9 @@ func (s *Service) seedGate(ctx context.Context, p SeedPlan) error {
 	if st.ArchivePaused {
 		return fmt.Errorf("Paused by owner")
 	}
+	if st.Tiering.Job != nil {
+		return fmt.Errorf("Another move in progress")
+	}
 	if st.Seeding.holds() {
 		if seedPhaseActive(st.Seeding.Phase) {
 			return fmt.Errorf("Another move in progress")
